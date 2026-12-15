@@ -1,6 +1,6 @@
 # SoftEther VPN Package Repository — Specification (`softether-build-opnsense`)
 
-*Revision 4 — finalised for the repository: single-repo scope, OPNsense/FreeBSD first (2026-12-15). Decision history: §11.*
+*Revision 5 — organisation confirmed (`cloud-related`), URL placeholders resolved; single-repo scope, OPNsense/FreeBSD first (2026-12-15). Decision history: §11.*
 
 ## 1. Overview & Objectives
 
@@ -25,7 +25,7 @@ One public repository ships the whole service:
 | Build side | default branch: workflows, ports patches, `versions.json`, `state.json`, scripts |
 | Package side | `gh-pages` branch: the published `pkg` repo + status/setup page; doubles as the retention store (§9) |
 | Targets | OPNsense `26.1.x` / `26.7.x` on `FreeBSD:14:amd64` and `FreeBSD:15:amd64` (§2) |
-| Output | signed `pkg` repository at `https://<github-user>.github.io/softether-build-opnsense/<ABI>/latest` |
+| Output | signed `pkg` repository at `https://cloud-related.github.io/softether-build-opnsense/<ABI>/latest` |
 | Consumer | OPNsense client config (§7): two-file drop, no auth, no CLI |
 
 The Linux/apt sibling (`softether-build-linux`, Debian Trixie first) is designed and deferred — §8.
@@ -163,7 +163,7 @@ Each OPNsense repo is monitored **on the branch configured in `versions.json`** 
   * **`pkg` tooling:** GitHub's Ubuntu runners do **not** ship `pkg`. Either `apt-get install pkg` on the host or run the `pkg repo` step inside a FreeBSD VM. Do not assume it is present.
   * Downloads all ABI folders into a single tree (`FreeBSD:14:amd64/latest/`, `FreeBSD:15:amd64/latest/`).
   * Generates `meta.conf` and `packagesite.pkg` via `pkg repo` signed with an RSA private key stored in GitHub Actions Secret `PKG_SIGNING_KEY`.
-  * Force-pushes the static repository tree (plus an `index.html` status/setup page, a `repo.pub` public key, and **`.nojekyll`** so Jekyll processing does not mangle or hide the tree) to the `gh-pages` branch.
+  * Force-pushes the static repository tree (plus an `index.html` status/setup page, a `repo.pub` public key, and **.nojekyll** so Jekyll processing does not mangle or hide the tree) to the `gh-pages` branch.
   * **Retention (§9):** snapshots the current generation as `previous/` in the same tree and prunes anything older than the last two successful builds before the force-push.
 
 ---
@@ -191,7 +191,7 @@ End-user setup on the firewall requires dropping two files:
 2. **Repo Definition:** `/usr/local/etc/pkg/repos/SoftEther.conf`
    ```ucl
    SoftEther: {
-     url: "https://<github-user>.github.io/softether-build-opnsense/${ABI}/latest",
+     url: "https://cloud-related.github.io/softether-build-opnsense/${ABI}/latest",
      signature_type: "PUBKEY",
      pubkey: "/usr/local/etc/ssl/certs/softether-repo.pub",
      enabled: yes,
@@ -209,7 +209,7 @@ Deferred by the owner (2026-12-15) while the OPNsense side is implemented first.
 * **Packages:** `softether` (4.x RTM) and `softether5` (5.x) built from **upstream source** (CMake on both trains — no ports lag, no bump-script equivalent). No plugin dimension: the `vpnserver`/`vpncmd` binaries plus a **systemd unit** instead of `os-softether`; config under `/etc/softether`, state under `/var/db/softether`.
 * **Build & publish:** `ubuntu-latest` with a plain `debian:trixie` container (docker) — no nested VM, no QCOW2 images; minimal in-repo `debian/` packaging; `Packages.gz` + `Release`/`InRelease` signed with a GPG key in the repo's own secret (`APT_SIGNING_KEY`), public keyring published alongside; the same artifact-handoff → single publish job → force-push `gh-pages` pattern as §5.3, with the §9 retention applied to the apt pool (previous generation's `.deb`s kept for rollback/re-download).
 * **Change detection:** its own copy of `check-upstream.yml` polling the same two SoftEther upstreams against its own `state.json`; dispatches target only the codenames listed in `linux-targets.json`.
-* **Client setup:** keyring under `/etc/apt/keyrings/`, then `deb [signed-by=/etc/apt/keyrings/softether-repo.gpg] https://<github-user>.github.io/softether-build-linux/ trixie main`, then `apt update && apt install softether5` (or `softether`).
+* **Client setup:** keyring under `/etc/apt/keyrings/`, then `deb [signed-by=/etc/apt/keyrings/softether-repo.gpg] https://cloud-related.github.io/softether-build-linux/ trixie main`, then `apt update && apt install softether5` (or `softether`).
 * **Open items when it resumes:** enumerate the real build deps for both trains and determine whether a trixie `cpu_features` equivalent exists or must be vendored; choose `dpkg-deb --build` (staged root) vs `fpm` for `.deb` wrapping; seed files including `linux-targets.json`.
 
 ---
@@ -241,10 +241,14 @@ Net: while the repo is public, the free tier is effectively unbounded for this d
 
 ## 11. Changes log
 
+### Revision 5 (2026-12-15) — organisation confirmed
+1. **Repository located and confirmed:** `cloud-related/softether-build-opnsense` (public, created 2026-12-15; `doc/spec.md` committed there at Revision 4). The §12 open item "confirm the GitHub account/org name" is closed.
+2. **URL placeholders resolved:** all `<github-user>` occurrences replaced with `cloud-related` — published URLs are org Pages (`https://cloud-related.github.io/softether-build-opnsense/...`); the deferred sibling resolves to `https://cloud-related.github.io/softether-build-linux/`.
+
 ### Revision 4 (2026-12-15) — single-repo scope, finalised for the repository
 1. **Scope reduced per owner:** the specification now covers `softether-build-opnsense` only (OPNsense/FreeBSD first); the two-repo framing is removed from §1 (topology table → single-repo description) and §10 is reframed for this repo.
 2. **§8 condensed to a deferral note:** the Debian Trixie mini-spec keeps its settled design (repo name, `linux-targets.json`, container build, apt signing, systemd unit, own poller, client config) plus its two open items, recorded for when the sibling is picked up.
-3. **Finalised for the repo:** revision markers cleaned from the body, §7 hardcodes the repo name (`softether-build-opnsense`), open items re-scoped to this repo, and the GitHub account name remains a `<github-user>` placeholder until confirmed (§12).
+3. **Finalised for the repo:** revision markers cleaned from the body, §7 hardcodes the repo name (`softether-build-opnsense`), open items re-scoped to this repo.
 
 ### Revision 3 (2026-12-15)
 1. **Two-repo topology:** §1 now defines `softether-build-opnsense` (FreeBSD/OPNsense) and `softether-build-linux` (Debian Trixie), with shared conventions and independent per-repo budgets.
@@ -276,4 +280,3 @@ Net: while the repo is public, the free tier is effectively unbounded for this d
 * Generate the signing keypair; export `repo.pub` (pkg); store the private key as `PKG_SIGNING_KEY` in the repo's Actions secrets (the apt-side `APT_SIGNING_KEY` belongs to the deferred sibling, §8).
 * Seed files — `check-upstream.yml`, `build-packages.yml` (incl. the publish job), `versions.json`, `state.json`, `scripts/bump-ports.sh`, `README.md`, `.nojekyll`, `index.html` status page.
 * Decide the AI-maintenance automation loop (bot-branch vs PR flow) and set a `daily_cap` on the fix-CI trigger.
-* Confirm the GitHub account/org name so the `<github-user>` placeholders (§5.3, §7, §8) and the README URLs can be finalised, and confirm whether `softether-build-opnsense` already exists or must be created.
