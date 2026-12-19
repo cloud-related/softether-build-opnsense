@@ -12,8 +12,11 @@
 #      checkout supplies config/<series>/build.conf, whose OS?= pin is
 #      cross-checked against the row's FreeBSD release — the series/
 #      release pairing (26.1/14.3, 26.7/15.1) is never conflated (§2);
-#   3. plugin overlay: mimugmail/plugins' security/softether is fetched
-#      and checked out onto the pinned plugins tree (§4.1 provenance);
+#   3. plugin overlay: mimugmail/plugins is cloned into its own tree and
+#      its security/softether copied onto the pinned plugins tree (§4.1
+#      provenance) — a copy, not a fetch: a fetch carries the object-hash
+#      algorithm across (a sha256 fork cannot land in a sha1 tree and
+#      vice versa — "mismatched algorithms"), a copy does not care;
 #      PLUGIN_DEVEL is normalised to empty — the 26.x framework would
 #      otherwise rename the package os-softether-devel (tier 4), the
 #      20.7-era source predates that logic and mimugmail distributes the
@@ -102,6 +105,7 @@ MAIN="$PD/ports/main"
 PLUGINS="$PD/ports/plugins"
 PLUGINS5="$PD/ports/plugins5"
 TOOLSDIR="$PD/tools"
+FORK="$PD/fork-plugins"                            # shallow clone of mimugmail/plugins
 SEED="$JAILROOT/usr/local/seed-repo"    # in-jail path: /usr/local/seed-repo
 
 # --- tool sanity ---------------------------------------------------------------
@@ -207,18 +211,28 @@ log "build.conf check: series $SERIES pairs with FreeBSD $RELEASE"
 
 # --- plugin overlay (§4.1 / §5.2 step 1) ----------------------------------------
 log "overlaying security/softether from mimugmail/plugins (preserved source)"
-git -C "$PLUGINS" fetch --depth 1 https://github.com/mimugmail/plugins refs/heads/master
-# The fork's category case is resolved from its own tree: git pathspecs are
-# case-sensitive and opnsense forks capitalise category directories.
-PLUG_CAT=$(git -C "$PLUGINS" ls-tree FETCH_HEAD --name-only | \
+# The fork is cloned into its own tree and its port directory COPIED onto
+# the pinned plugins tree — not fetched into it: a fetch carries the
+# object-hash algorithm across (a sha256 fork cannot land in a sha1 tree
+# and vice versa — "fatal: mismatched algorithms"), a copy does not care.
+# The destination follows the pinned tree's own category case via
+# origin_case (git pathspecs are case-sensitive; the trees capitalise
+# category directories).
+rm -rf "$FORK"
+git clone --depth 1 https://github.com/mimugmail/plugins "$FORK"
+PLUG_CAT=$(git -C "$FORK" ls-tree HEAD --name-only | \
 	awk '{ if (tolower($0) ~ /^security\/?$/) { sub(/\/$/, "", $0); print; exit } }')
-[ -n "$PLUG_CAT" ] || die "mimugmail/plugins has no security/ directory at master"
-PLUG_PORT=$(git -C "$PLUGINS" ls-tree "FETCH_HEAD:$PLUG_CAT" --name-only | \
+[ -n "$PLUG_CAT" ] || die "mimugmail/plugins has no security/ directory at HEAD"
+PLUG_PORT=$(git -C "$FORK" ls-tree "HEAD:$PLUG_CAT" --name-only | \
 	awk '{ if (tolower($0) ~ /^softether\/?$/) { sub(/\/$/, "", $0); print; exit } }')
 [ -n "$PLUG_PORT" ] || die "mimugmail/plugins $PLUG_CAT carries no softether/ directory"
-git -C "$PLUGINS" checkout FETCH_HEAD -- "$PLUG_CAT/$PLUG_PORT"
+DEST=$(origin_case "$PLUGINS" "$PLUG_CAT/$PLUG_PORT")
+rm -rf "$PLUGINS/$DEST"
+mkdir -p "$PLUGINS/$(dirname "$DEST")"
+cp -a "$FORK/$PLUG_CAT/$PLUG_PORT" "$PLUGINS/$DEST"
+log "overlay copied: $PLUG_CAT/$PLUG_PORT -> $PLUGINS/$DEST"
 
-PLUG_MK="$PLUGINS/$PLUG_CAT/$PLUG_PORT/Makefile"
+PLUG_MK="$PLUGINS/$DEST/Makefile"
 [ -f "$PLUG_MK" ] || die "overlay produced no $PLUG_MK"
 
 # Normalise PLUGIN_DEVEL (a deliberate third patch, applied to both trees):
@@ -234,7 +248,7 @@ fi
 # --- os-softether5 scratch tree (§4.1 build note, resolved in Revision 8) --------
 rm -rf "$PLUGINS5"
 cp -a "$PLUGINS" "$PLUGINS5"
-PLUG_MK5="$PLUGINS5/$PLUG_CAT/$PLUG_PORT/Makefile"
+PLUG_MK5="$PLUGINS5/$DEST/Makefile"
 [ -f "$PLUG_MK5" ] || die "scratch copy produced no $PLUG_MK5"
 
 # The patched variant: 5.x dependency, renamed so the package is
@@ -325,10 +339,11 @@ CONF
 log "jail repo config written (SoftEtherLocal -> file:///usr/local/seed-repo)"
 
 # --- phase 2+3: plugin packages (§5.2 step 5) ------------------------------------
-log "bulk plugins tree: $PLUG_CAT/$PLUG_PORT -> os-softether (4.x)"
-poudriere bulk -j "$JAIL" -p plugins "$(origin_case "$PLUGINS" security/softether)"
-log "bulk plugins5 tree: $PLUG_CAT/$PLUG_PORT -> os-softether5 (5.x, patched)"
-poudriere bulk -j "$JAIL" -p plugins5 "$(origin_case "$PLUGINS5" security/softether)"
+# $DEST is already resolved against the trees' on-disk category case.
+log "bulk plugins tree: $DEST -> os-softether (4.x)"
+poudriere bulk -j "$JAIL" -p plugins "$DEST"
+log "bulk plugins5 tree: $DEST -> os-softether5 (5.x, patched)"
+poudriere bulk -j "$JAIL" -p plugins5 "$DEST"
 
 # --- collect (§5.2 step 6) --------------------------------------------------------
 mkdir -p "$OUT"
