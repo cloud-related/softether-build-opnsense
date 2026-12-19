@@ -1,0 +1,184 @@
+# check-upstream.yml — the upstream poller (spec §3) plus the quiet-month
+# no-op commit (§6).
+#
+# Every 6 hours it compares, against state.json:
+#   * SoftEtherVPN/SoftEtherVPN_Stable  default-branch HEAD  (4.x RTM)
+#   * SoftEtherVPN/SoftEtherVPN         default-branch HEAD  (5.x)
+#   * mimugmail/plugins                 default-branch HEAD  (the fork that
+#     preserves security/softether — §3, monitored upstream 4)
+#   * the latest point-release tag per active series, through the
+#     opnsense/tools tags filtered ^<series>. and version-sorted (§2)
+#
+# Anything that moved is written back to state.json (which also resets
+# the 60-day cron pause), and build-packages.yml is dispatched with the
+# affected series:
+#   * a SoftEther HEAD moved        -> all active series (both trains);
+#   * the plugin fork moved         -> all active series (both variants);
+#   * a new point tag for series S  -> series S only.
+#
+# The monthly schedule ("0 4 1 * *") is the quiet-month backstop: when
+# last_upstream_change is older than 45 days it commits a no-op timestamp
+# so the repo never sits 60 days without a default-branch commit (§6).
+#
+# Note: the poller never builds. It only keeps state.json honest and
+# dispatches the builder; the builder reads versions.json + state.json
+# from its own checkout (§5).
+#
+name: check-upstream
+
+on:
+  schedule:
+    - cron: "0 */6 * * *"   # the poller: every 6 hours
+    - cron: "0 4 1 * *"     # monthly: the quiet-month no-op commit (§6)
+  workflow_dispatch:
+
+permissions:
+  contents: write           # commit state.json
+  actions: write            # dispatch build-packages.yml
+
+# The poller is idempotent; an overlapping cron run only needs to lose.
+concurrency:
+  group: check-upstream
+  cancel-in-progress: true
+
+jobs:
+  poll:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0    # the job commits and pushes state.json
+
+      - name: Poll upstreams, update state.json, dispatch builds
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SCHEDULE: ${{ github.event.schedule }}
+        run: |
+          set -eu
+
+          STATE=state.json
+          VERSIONS=versions.json
+          NOW=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+
+          # --- current HEADs of the three watched repos -----------------------
+          # The commits endpoint without a sha uses the repository's
+          # default branch — exactly what §3 watches.
+          get_head() { # get_head <owner/repo> -> "sha<TAB>date<TAB>subject"
+            gh api "repos/$1/commits?per_page=1" \
+              | jq -r '.[0] | "\(.sha)\t\(.commit.committer.date)\t\(.commit.message | split("\n")[0])"'
+          }
+
+          SE4=$(get_head SoftEtherVPN/SoftEtherVPN_Stable)
+          SE5=$(get_head SoftEtherVPN/SoftEtherVPN)
+          MIMO=$(get_head mimugmail/plugins)
+
+          # --- latest point tag per active series ------------------------------
+          # opnsense/tools carries the shared point-release tags (§2). The
+          # tags endpoint lists newest first; --paginate is cheap here (the
+          # repo holds a few hundred tags at most) and keeps the comparison
+          # exact. sort -V is GNU sort on the runner: 26.7.11 > 26.7.9.
+          latest_tag_for() { # latest_tag_for <series> -> newest "<series>.X" tag
+            gh api "repos/opnsense/tools/tags?per_page=100" --paginate \
+              | jq -r '.[].name' \
+              | grep -E "^${1//./\\.}\.[0-9]" \
+              | sort -V \
+              | tail -n1
+          }
+
+          # --- compare against state.json ---------------------------------------
+          old_head() { jq -r ".upstreams[\"$1\"].head // \"MISSING\"" "$STATE"; }
+
+          reasons=""
+          targets=""
+          ACTIVE=$(jq -r '.[] | select(.status == "active") | .version' "$VERSIONS")
+
+          add_all_series() {
+            for s in $ACTIVE; do targets="$targets,$s"; done
+          }
+
+          if [ "$(printf '%s' "$SE4" | cut -f1)" != "$(old_head SoftEtherVPN/SoftEtherVPN_Stable)" ]; then
+            reasons="$reasons SoftEther 4.x HEAD moved;"
+            add_all_series
+          fi
+          if [ "$(printf '%s' "$SE5" | cut -f1)" != "$(old_head SoftEtherVPN/SoftEtherVPN)" ]; then
+            reasons="$reasons SoftEther 5.x HEAD moved;"
+            add_all_series
+          fi
+          if [ "$(printf '%s' "$MIMO" | cut -f1)" != "$(old_head mimugmail/plugins)" ]; then
+            reasons="$reasons plugin fork (mimugmail/plugins) moved;"
+            add_all_series
+          fi
+
+          # Point tags: build the new tags_seen map as JSON while comparing.
+          TAGS_JSON=$(jq -n '{}')
+          for s in $ACTIVE; do
+            pinned=$(jq -r --arg s "$s" '.[] | select(.version == $s) | .tag' "$VERSIONS")
+            newest=$(latest_tag_for "$s")
+            [ -n "$newest" ] || newest="$pinned"   # nothing found: keep the pin
+            if [ "$newest" != "$pinned" ]; then
+              reasons="$reasons new point tag $newest for series $s;"
+              targets="$targets,$s"
+            fi
+            TAGS_JSON=$(jq --arg s "$s" --arg t "$newest" '.[$s] = $t' <<<"$TAGS_JSON")
+          done
+
+          # Deduplicate the target list (a HEAD move already covers all
+          # series; a tag move adds its own).
+          targets=$(printf '%s' "$targets" | tr ',' '\n' | sed '/^$/d' | sort -u | tr '\n' ',' | sed 's/,$//')
+
+          # --- nothing moved ----------------------------------------------------
+          if [ -z "$reasons" ]; then
+            if [ "${SCHEDULE:-}" = "0 4 1 * *" ]; then
+              # Monthly backstop (§6): keep the 60-day cron pause from
+              # firing during a quiet month with a no-op timestamp commit.
+              last_change=$(jq -r '.last_upstream_change // "1970-01-01T00:00:00Z"' "$STATE")
+              last_epoch=$(date -u -d "$last_change" +%s)
+              now_epoch=$(date -u -d "$NOW" +%s)
+              age_days=$(( (now_epoch - last_epoch) / 86400 ))
+              if [ "$age_days" -gt 45 ]; then
+                jq --arg now "$NOW" '.last_run = $now' "$STATE" > "$STATE.tmp"
+                mv "$STATE.tmp" "$STATE"
+                git config user.name "github-actions[bot]"
+                git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+                git add "$STATE"
+                git commit -m "chore: monthly no-op timestamp commit (no upstream change in ${age_days} days)"
+                git push
+              fi
+            fi
+            exit 0
+          fi
+
+          # --- something moved: write the new state, commit, dispatch -----------
+          se4_sha=$(printf '%s' "$SE4" | cut -f1)
+          se4_date=$(printf '%s' "$SE4" | cut -f2)
+          se4_subj=$(printf '%s' "$SE4" | cut -f3)
+          se5_sha=$(printf '%s' "$SE5" | cut -f1)
+          se5_date=$(printf '%s' "$SE5" | cut -f2)
+          se5_subj=$(printf '%s' "$SE5" | cut -f3)
+          mimo_sha=$(printf '%s' "$MIMO" | cut -f1)
+          mimo_date=$(printf '%s' "$MIMO" | cut -f2)
+          mimo_subj=$(printf '%s' "$MIMO" | cut -f3)
+
+          jq --arg now "$NOW" \
+             --arg se4_sha "$se4_sha" --arg se4_date "$se4_date" --arg se4_subj "$se4_subj" \
+             --arg se5_sha "$se5_sha" --arg se5_date "$se5_date" --arg se5_subj "$se5_subj" \
+             --arg mimo_sha "$mimo_sha" --arg mimo_date "$mimo_date" --arg mimo_subj "$mimo_subj" \
+             --argjson tags "$TAGS_JSON" \
+             '.last_run = $now
+              | .last_upstream_change = $now
+              | .upstreams["SoftEtherVPN/SoftEtherVPN_Stable"] = {train: "4.x-rtm", watch: "default-branch-head", head: $se4_sha, head_date: $se4_date, head_subject: $se4_subj}
+              | .upstreams["SoftEtherVPN/SoftEtherVPN"] = {train: "5.x", watch: "default-branch-head", head: $se5_sha, head_date: $se5_date, head_subject: $se5_subj}
+              | .upstreams["mimugmail/plugins"] = {train: "plugin", watch: "default-branch-head", head: $mimo_sha, head_date: $mimo_date, head_subject: $mimo_subj}
+              | .opnsense_series_tags_seen = (.opnsense_series_tags_seen * $tags)' \
+             "$STATE" > "$STATE.tmp"
+          mv "$STATE.tmp" "$STATE"
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add "$STATE"
+          git commit -m "chore: state.json — upstream update ($(printf '%s' "$reasons" | sed 's/^ *//;s/; */;/g'))"
+          git push
+
+          gh workflow run build-packages.yml --ref main \
+            -f series="$targets" \
+            -f reason="$(printf '%s' "$reasons" | sed 's/^ *//')"
