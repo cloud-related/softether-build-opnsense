@@ -1,0 +1,159 @@
+# build-packages.yml — the builder (spec §5). check-upstream.yml dispatches
+# it (§3); it builds one row per active series and uploads pkg-out/ for the
+# publish job (§5.3). The publish job lands with task 6.
+#
+# Triggers:
+#   * workflow_dispatch from check-upstream.yml with:
+#       series  comma-separated OPNsense series to build ("" = all active)
+#       reason  free text, echoed into the log for traceability
+#   * manual runs from the Actions tab (same inputs).
+#
+# Matrix rows come from versions.json (§2 — "adding 27.1 or retiring 26.1
+# requires no workflow YAML edits"): the matrix job filters the active
+# entries, intersects them with the `series` input, and enriches each row
+# with the SoftEther versions recorded in state.json (head_subject of the
+# two upstreams; head_date becomes the 4.x MASTER_SITES date YYYY.MM.DD).
+# Empty/missing state is tolerated: the script keeps the tree's pinned
+# versions when a target is empty.
+#
+# One matrix row = one FreeBSD VM run of scripts/build-in-vm.sh (§5.2):
+#   * host disk reclaimed first (.NET / Android / GHC / Docker, §5.1+§6)
+#     with a fail-fast disk guard;
+#   * vmactions/freebsd-vm@v1.6.1 pinned (§5.1), release: always explicit
+#     from versions.json (v1.6.1 defaults to 15.2 when omitted),
+#     mem: 6144, prepared image cached (cache-after-prepare + a
+#     key-suffix for deliberate invalidation), data/cache dirs controlled
+#     so the footprint stays observable and prunable (§6 eviction row);
+#   * per-ABI concurrency group with cancel-in-progress: false, so
+#     overlapping dispatches queue instead of racing on the same tree (§3);
+#   * pkg-out/ uploaded with retention-days: 1 (§5.3, §6 quota row).
+#
+name: build-packages
+
+on:
+  workflow_dispatch:
+    inputs:
+      series:
+        description: "Comma-separated OPNsense series to build (empty = all active)"
+        required: false
+        default: ""
+      reason:
+        description: "Why this run was dispatched (from check-upstream)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  # --- matrix resolution: versions.json + state.json -> one row per series ---
+  matrix:
+    runs-on: ubuntu-latest
+    outputs:
+      include: ${{ steps.set.outputs.include }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve build rows
+        id: set
+        env:
+          SERIES: ${{ inputs.series }}
+        run: |
+          set -eu
+          # Active rows, intersected with the requested series ("" = all).
+          rows=$(jq -c --arg w "${SERIES:-}" '
+            [.[] | select(.status == "active")]
+            | if $w == "" then .
+              else [.[] | select((($w | split(",")) | index(.version)) != null)]
+              end' versions.json)
+
+          # SoftEther versions from state.json (filled by check-upstream).
+          # head_subject carries the version per the build-in-vm.sh usage
+          # (a leading v / trailing -rtm is stripped downstream); missing
+          # state yields empty strings and the tree's pins stay.
+          se4=$(jq -r '.upstreams["SoftEtherVPN/SoftEtherVPN_Stable"] // {} | .head_subject // ""' state.json)
+          se4d=$(jq -r '.upstreams["SoftEtherVPN/SoftEtherVPN_Stable"] // {} | .head_date // ""' state.json | cut -c1-10 | tr '-' '.')
+          se5=$(jq -r '.upstreams["SoftEtherVPN/SoftEtherVPN"] // {} | .head_subject // ""' state.json)
+
+          include=$(jq -c --arg se4 "$se4" --arg se4d "$se4d" --arg se5 "$se5" '
+            [.[] | {
+              version, tag, abi, freebsd_release,
+              se4_target: $se4, se4_date: $se4d, se5_target: $se5
+            }]' <<<"$rows")
+
+          echo "include=$include" >> "$GITHUB_OUTPUT"
+          echo "rows: $include"
+          echo "reason: ${REASON:-manual}"
+
+  # --- one VM build per row ----------------------------------------------------
+  build:
+    needs: matrix
+    runs-on: ubuntu-latest
+    concurrency:
+      group: build-${{ matrix.abi }}
+      cancel-in-progress: false   # overlapping dispatches queue (§3)
+    strategy:
+      fail-fast: false            # one bad ABI must not kill the wave
+      matrix:
+        include: ${{ fromJson(needs.matrix.outputs.include) }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Reclaim host disk (§5.1, §6)
+        run: |
+          set -eu
+          # .NET SDKs, Android SDK, Haskell toolchain, PowerShell, Swift —
+          # the big pre-installed trees; Docker images/volumes on top.
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /usr/local/share/powershell /usr/share/swift || true
+          sudo docker system prune -af --volumes || true
+          df -h /
+          avail=$(df -BG --output=avail / | tail -1 | tr -dc '0-9')
+          if [ "$avail" -lt 24 ]; then
+            echo "::error::host disk ${avail} GB free — under the 24 GB floor"
+            exit 1
+          fi
+          if [ "$avail" -lt 32 ]; then
+            echo "::warning::host disk ${avail} GB free (target ≥ 28 GB, §5.1)"
+          fi
+
+      - name: Build packages in FreeBSD VM (§5.1, §5.2)
+        uses: vmactions/freebsd-vm@v1.6.1
+        with:
+          release: ${{ matrix.freebsd_release }}   # always explicit: v1.6.1 defaults to 15.2 when omitted
+          mem: 6144
+          cache-after-prepare: true
+          cache-after-prepare-key-suffix: ${{ matrix.version }}-pd
+          data-dir: ${{ github.workspace }}/.freebsd/data
+          cache-dir: ${{ github.workspace }}/.freebsd/cache
+          prepare: |
+            pkg install -y git >/dev/null || true
+          run: |
+            set -eu
+            echo "build-packages: series ${{ matrix.version }} @ ${{ matrix.tag }} (${{ matrix.abi }}, FreeBSD ${{ matrix.freebsd_release }})"
+            echo "build-packages: reason: ${{ inputs.reason }}"
+            # Locate the synced workspace inside the VM (the action rsyncs
+            # it in; the script resolves the repo root from its own path).
+            SCRIPT=""
+            for d in "$PWD" "$HOME" /home/*/ ; do
+              [ -n "$SCRIPT" ] && break
+              [ -f "${d}scripts/build-in-vm.sh" ] && SCRIPT="${d}scripts/build-in-vm.sh"
+            done
+            [ -n "$SCRIPT" ] || { echo "build-packages: workspace not synced into the VM" >&2; exit 1; }
+            cd "$(dirname "$SCRIPT")/.."
+            sh scripts/build-in-vm.sh \
+              "${{ matrix.version }}" \
+              "${{ matrix.tag }}" \
+              "${{ matrix.abi }}" \
+              "${{ matrix.freebsd_release }}" \
+              "${{ matrix.se4_target }}" \
+              "${{ matrix.se4_date }}" \
+              "${{ matrix.se5_target }}"
+
+      - name: Upload package tree (§5.3)
+        uses: actions/upload-artifact@v4
+        with:
+          name: pkg-out-${{ matrix.version }}-${{ matrix.abi }}
+          path: pkg-out/
+          retention-days: 1
+          if-no-files-found: error
