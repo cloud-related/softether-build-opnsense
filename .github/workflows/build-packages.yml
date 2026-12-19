@@ -192,9 +192,10 @@ jobs:
             fi
             cd "$(dirname "$SCRIPT")/.."
             echo "::error::vm-trace-2: script at $SCRIPT — cwd $PWD"
-            # Trace into a file; on failure the last 25 lines are replayed
-            # as ::error annotations (the only readable channel — run #3
-            # post-mortem).
+            # Trace into a file; on failure the last 30 lines are replayed
+            # as ONE joined ::error annotation (the only readable channel —
+            # run #3 post-mortem; run #6 showed the 10-annotation cap eats
+            # per-line replays: only the 6 oldest tail lines survived).
             set +e
             sh -x scripts/build-in-vm.sh \
               "${{ matrix.version }}" \
@@ -209,7 +210,7 @@ jobs:
             echo "::error::vm-trace-3: script exited rc=$rc"
             if [ "$rc" -ne 0 ]; then
               if [ -f /tmp/build-trace.log ]; then
-                tail -n 25 /tmp/build-trace.log | sed -e 's/%/%25/g' -e 's/^/::error::vm-tail::/'
+                echo "::error::vm-tail:: ($(wc -l < /tmp/build-trace.log | tr -d ' ') lines) $(tail -n 30 /tmp/build-trace.log | tr '\n' '|' | sed 's/%/%25/g')"
               else
                 echo "::error::vm-trace: no trace file at /tmp/build-trace.log"
               fi
