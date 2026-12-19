@@ -1,0 +1,335 @@
+#!/bin/sh
+#
+# build-in-vm.sh — one matrix row of the package build (spec §5.2).
+#
+# Runs INSIDE the FreeBSD VM (vmactions/freebsd-vm@v1.6.1, §5.1) with the
+# repo workspace synced in, and builds one OPNsense series end to end:
+#
+#   1. tool sanity: pkg, git, poudriere (the VM image ships none of the
+#      last two — install what is missing);
+#   2. trees: opnsense/tools, opnsense/ports and opnsense/plugins cloned
+#      (shallow) at the series' shared point-release tag; the tools
+#      checkout supplies config/<series>/build.conf, whose OS?= pin is
+#      cross-checked against the row's FreeBSD release — the series/
+#      release pairing (26.1/14.3, 26.7/15.1) is never conflated (§2);
+#   3. plugin overlay: mimugmail/plugins' security/softether is fetched
+#      and checked out onto the pinned plugins tree (§4.1 provenance);
+#      PLUGIN_DEVEL is normalised to empty — the 26.x framework would
+#      otherwise rename the package os-softether-devel (tier 4), the
+#      20.7-era source predates that logic and mimugmail distributes the
+#      plain os-softether (§4.1 build note);
+#   4. version bumps: scripts/bump-ports.sh for both trains (4.x and 5.x),
+#      with DISTDIR pointed at the controlled distfiles cache;
+#   5. poudriere: a jail for the row's FreeBSD release plus three
+#      null-mounted trees — main (opnsense/ports), plugins (pinned
+#      opnsense/plugins + overlay) and plugins5 (scratch copy carrying
+#      the os-softether5 patch);
+#   6. builds:
+#        bulk main     security/softether security/softether5 devel/cpu_features
+#        seed repo     the phase-1 packages, indexed with "pkg repo" and
+#                      exposed to the jail — the plugin framework declares
+#                      no RUN_DEPENDS (Mk/common.mk has no mapping), so
+#                      poudriere sees a zero-dependency origin and the
+#                      plugin's own "pkg install -yA <dep>" step needs
+#                      this repo to resolve its dependency;
+#        bulk plugins  security/softether -> os-softether  (4.x)
+#        bulk plugins5 security/softether -> os-softether5 (5.x, patched);
+#   7. collect: every package THIS run produced (newer than the run
+#      marker — a cached poudriere data dir can hold prior generations;
+#      the publish job's two-generation retention, §9, is the repo-level
+#      guard) copied into the workspace's pkg-out/, which the action
+#      syncs back to the runner for the publish job (§5.3).
+#
+# Usage:
+#   sh scripts/build-in-vm.sh <series> <tag> <abi> <freebsd-release> \
+#       <softether-target> <softether-release-date> [softether5-target]
+#
+#     <series>                 OPNsense series, e.g. "26.7" (versions.json)
+#     <tag>                    shared point-release tag, e.g. "26.7.11"
+#     <abi>                    full ABI, e.g. "FreeBSD:15:amd64"
+#     <freebsd-release>        base release, e.g. "15.1"
+#     <softether-target>       4.x version, e.g. "4.44-9807" (from state.json
+#                              head_subject; a leading "v"/trailing "-rtm"
+#                              is fine — bump-ports.sh strips them)
+#     <softether-release-date> 4.x MASTER_SITES date, "YYYY.MM.DD", e.g.
+#                              "2025.04.16" (from state.json head_date)
+#     [softether5-target]      optional 5.x version, e.g. "5.2.5192"; when
+#                              omitted the tree's pinned version stays
+#                              (the bump would no-op anyway)
+#
+# All derived state lives under /usr/local/poudriere (jails, ports trees,
+# packages, distfiles) so the workflow caches it between runs; the repo
+# workspace is only read, plus pkg-out/ for the deliverable.
+#
+# Invoke with "sh" — files pushed through the GitHub contents API land
+# without the mode bit.
+#
+set -eu
+
+die() { printf 'build-in-vm: error: %s\n' "$*" >&2; exit 1; }
+log() { printf 'build-in-vm: %s\n' "$*" >&2; }
+
+[ "$#" -ge 6 ] || die "usage: $0 <series> <tag> <abi> <freebsd-release> <softether-target> <softether-release-date> [softether5-target]"
+
+SERIES=$1
+TAG=$2
+ABI=$3
+RELEASE=$4
+SE4=$5
+SE4DATE=$6
+SE5=${7:-}
+
+# Full ABI ("FreeBSD:15:amd64") -> machine architecture ("amd64").
+ARCH=$(printf '%s' "$ABI" | sed -e 's/^.*://')
+case "$ARCH" in
+	amd64|i386|aarch64|armv6|armv7|riscv64|powerpc64|powerpc64le) ;;
+	*) die "unexpected architecture '$ARCH' in ABI '$ABI'" ;;
+esac
+
+# One jail per series row, e.g. "se-267".
+JAIL="se-$(printf '%s' "$SERIES" | tr -d '.')"
+
+REPO=$(cd "$(dirname "$0")/.." && pwd) || die "cannot resolve the repo root from $0"
+OUT="$REPO/pkg-out"
+
+# Poudriere layout — deterministic paths so the workflow can cache them.
+PD=/usr/local/poudriere
+JAILROOT="$PD/jails/$JAIL"
+MAIN="$PD/ports/main"
+PLUGINS="$PD/ports/plugins"
+PLUGINS5="$PD/ports/plugins5"
+TOOLSDIR="$PD/tools"
+SEED="$JAILROOT/usr/local/seed-repo"    # in-jail path: /usr/local/seed-repo
+
+# --- tool sanity ---------------------------------------------------------------
+command -v pkg >/dev/null 2>&1 || export PATH="$PATH:/usr/sbin"
+command -v pkg >/dev/null 2>&1 || die "pkg(8) not found in the VM"
+
+if ! command -v git >/dev/null 2>&1; then
+	log "git missing in the VM — installing"
+	pkg install -y git >/dev/null 2>&1 || die "pkg install git failed"
+	command -v git >/dev/null 2>&1 || die "git still missing after install"
+fi
+
+if ! command -v poudriere >/dev/null 2>&1; then
+	log "poudriere missing in the VM — installing"
+	pkg install -y ports-mgmt/poudriere >/dev/null 2>&1 || die "pkg install ports-mgmt/poudriere failed"
+	command -v poudriere >/dev/null 2>&1 || die "poudriere still missing after install"
+fi
+
+# --- helpers -------------------------------------------------------------------
+
+# origin_case <tree> <origin> — rewrite an origin to the tree's on-disk
+# category case (FreeBSD ports trees capitalise category directories, and
+# opnsense/ports + opnsense/plugins do the same; bulk gets the real case).
+origin_case() {
+	_oc_t=$1
+	_oc_o=$2
+	_oc_c=$(printf '%s' "$_oc_o" | cut -d/ -f1)
+	_oc_r=$(printf '%s' "$_oc_o" | cut -d/ -f2)
+	if [ -d "$_oc_t/$_oc_c" ]; then
+		printf '%s/%s\n' "$_oc_c" "$_oc_r"
+	else
+		printf '%s/%s\n' "$(printf '%s' "$_oc_c" | tr '[:lower:]' '[:upper:]')" "$_oc_r"
+	fi
+}
+
+# ensure_tree <dir> <url> <tag> — shallow checkout at the pinned tag; kept
+# when already exact (cache-friendly), otherwise re-cloned.
+ensure_tree() {
+	_et_d=$1
+	_et_u=$2
+	_et_t=$3
+	if [ -d "$_et_d/.git" ] && \
+	   [ "$(git -C "$_et_d" describe --exact-match --tags 2>/dev/null || true)" = "$_et_t" ]; then
+		log "tree $_et_d already at $_et_t — keeping"
+		return 0
+	fi
+	rm -rf "$_et_d"
+	log "cloning $_et_u @ $_et_t -> $_et_d"
+	git clone --depth 1 --branch "$_et_t" "$_et_u" "$_et_d"
+}
+
+# register_tree <name> <path> — null-mount a ports tree with poudriere,
+# idempotent across cached runs.
+register_tree() {
+	_rt_n=$1
+	_rt_p=$2
+	if poudriere ports -l 2>/dev/null | awk 'NR>1 {print $1}' | grep -qx "$_rt_n"; then
+		log "ports tree $_rt_n already registered"
+		return 0
+	fi
+	poudriere ports -c -p "$_rt_n" -m null -M "$_rt_p"
+}
+
+# --- poudriere configuration (§5.2 step 3) --------------------------------------
+mkdir -p /usr/local/etc "$PD/distfiles" "$PD/ports" "$PD/jails"
+cat > /usr/local/etc/poudriere.conf <<CONF
+FREEBSD_HOST=ftp.freebsd.org
+POUDRIERE_DATA=$PD
+DISTFILES_CACHE=$PD/distfiles
+NO_ZFS=yes
+CONF
+log "poudriere.conf written (NO_ZFS, DISTFILES_CACHE=$PD/distfiles)"
+
+# --- jail (§5.2 step 3) ----------------------------------------------------------
+if poudriere jail -l 2>/dev/null | awk 'NR>1 {print $1}' | grep -qx "$JAIL"; then
+	JAIL_VER=$(poudriere jail -l | awk -v j="$JAIL" '$1==j {print $2; exit}')
+	if [ "${JAIL_VER#"$RELEASE"-RELEASE}" != "$JAIL_VER" ]; then
+		log "jail $JAIL at $JAIL_VER — matches FreeBSD $RELEASE"
+	else
+		log "jail $JAIL at '${JAIL_VER:-none}', row wants ${RELEASE}-RELEASE — recreating"
+		poudriere jail -d -j "$JAIL"
+		poudriere jail -c -j "$JAIL" -v "${RELEASE}-RELEASE" -a "$ARCH"
+	fi
+else
+	log "creating jail $JAIL (FreeBSD ${RELEASE}-RELEASE, $ARCH)"
+	poudriere jail -c -j "$JAIL" -v "${RELEASE}-RELEASE" -a "$ARCH"
+fi
+[ -d "$JAILROOT" ] || die "jail root $JAILROOT missing after jail setup"
+
+# --- trees (§5.2 step 1) ----------------------------------------------------------
+ensure_tree "$MAIN" https://github.com/opnsense/ports "$TAG"
+ensure_tree "$TOOLSDIR" https://github.com/opnsense/tools "$TAG"
+ensure_tree "$PLUGINS" https://github.com/opnsense/plugins "$TAG"
+
+# build.conf cross-check: the series' pinned OS release must equal the row's
+# (the 26.1/14.3 and 26.7/15.1 pairings are never conflated — §2).
+BUILD_CONF="$TOOLSDIR/config/$SERIES/build.conf"
+[ -f "$BUILD_CONF" ] || die "no $BUILD_CONF — does opnsense/tools carry config/$SERIES at $TAG?"
+OS_PIN=$(awk -F= '/^OS[ \t]*\??=/{gsub(/[ \t"]/,\"\",$2); print $2; exit}' "$BUILD_CONF" | sed -e 's/-RELEASE$//')
+[ -n "$OS_PIN" ] || die "no OS?= pin in $BUILD_CONF"
+[ "$OS_PIN" = "$RELEASE" ] || die "build.conf pins OS $OS_PIN for series $SERIES, but the row asks for FreeBSD $RELEASE — series/release conflated"
+log "build.conf check: series $SERIES pairs with FreeBSD $RELEASE"
+
+# --- plugin overlay (§4.1 / §5.2 step 1) ----------------------------------------
+log "overlaying security/softether from mimugmail/plugins (preserved source)"
+git -C "$PLUGINS" fetch --depth 1 https://github.com/mimugmail/plugins refs/heads/master
+# The fork's category case is resolved from its own tree: git pathspecs are
+# case-sensitive and opnsense forks capitalise category directories.
+PLUG_CAT=$(git -C "$PLUGINS" ls-tree FETCH_HEAD --name-only | \
+	awk '{ if (tolower($0) ~ /^security\/?$/) { sub(/\/$/, "", $0); print; exit } }')
+[ -n "$PLUG_CAT" ] || die "mimugmail/plugins has no security/ directory at master"
+PLUG_PORT=$(git -C "$PLUGINS" ls-tree "FETCH_HEAD:$PLUG_CAT" --name-only | \
+	awk '{ if (tolower($0) ~ /^softether\/?$/) { sub(/\/$/, "", $0); print; exit } }')
+[ -n "$PLUG_PORT" ] || die "mimugmail/plugins $PLUG_CAT carries no softether/ directory"
+git -C "$PLUGINS" checkout FETCH_HEAD -- "$PLUG_CAT/$PLUG_PORT"
+
+PLUG_MK="$PLUGINS/$PLUG_CAT/$PLUG_PORT/Makefile"
+[ -f "$PLUG_MK" ] || die "overlay produced no $PLUG_MK"
+
+# Normalise PLUGIN_DEVEL (a deliberate third patch, applied to both trees):
+# the 26.x framework turns "yes" into the package os-softether-devel (tier
+# 4, -devel suffix); the 20.7-era source predates that logic and mimugmail
+# distributes the plain os-softether. An empty value keeps the package
+# named os-softether (PLUGIN_PREFIX?= os- in Mk/plugins.mk).
+if grep -q '^PLUGIN_DEVEL[[:space:]]*=' "$PLUG_MK"; then
+	sed -i '' -e 's/^PLUGIN_DEVEL[[:space:]]*=.*/PLUGIN_DEVEL=/' "$PLUG_MK"
+	log "PLUGIN_DEVEL normalised to empty (package stays os-softether, not os-softether-devel)"
+fi
+
+# --- os-softether5 scratch tree (§4.1 build note, resolved in Revision 8) --------
+rm -rf "$PLUGINS5"
+cp -a "$PLUGINS" "$PLUGINS5"
+PLUG_MK5="$PLUGINS5/$PLUG_CAT/$PLUG_PORT/Makefile"
+[ -f "$PLUG_MK5" ] || die "scratch copy produced no $PLUG_MK5"
+
+# The patched variant: 5.x dependency, renamed so the package is
+# os-softether5, conflicting with the unpatched variant. PLUGIN_CONFLICTS
+# is written BARE — Mk/plugins.mk appends the -devel form and prefixes
+# every entry with os- itself (writing "os-softether" would double-prefix).
+sed -i '' \
+	-e 's/^PLUGIN_NAME[[:space:]]*=.*/PLUGIN_NAME= softether5/' \
+	-e 's/^PLUGIN_DEPENDS[[:space:]]*=.*/PLUGIN_DEPENDS= softether5/' \
+	"$PLUG_MK5"
+awk '
+	{
+		if (!ins && $0 ~ /^[[:space:]]*\.include .*plugins\.mk/) {
+			print "PLUGIN_CONFLICTS= softether"
+			ins = 1
+		}
+		print
+	}
+' "$PLUG_MK5" > "$PLUG_MK5.tmp" || die "conflicts insertion failed"
+cat "$PLUG_MK5.tmp" > "$PLUG_MK5"
+rm -f "$PLUG_MK5.tmp"
+grep -q '^PLUGIN_NAME= softether5$' "$PLUG_MK5" || die "plugin name patch failed"
+grep -q '^PLUGIN_DEPENDS= softether5$' "$PLUG_MK5" || die "plugin depends patch failed"
+grep -q '^PLUGIN_CONFLICTS= softether$' "$PLUG_MK5" || die "plugin conflicts insertion failed"
+log "os-softether5 patch applied (PLUGIN_NAME/PLUGIN_DEPENDS -> softether5, bare PLUGIN_CONFLICTS)"
+
+register_tree main "$MAIN"
+register_tree plugins "$PLUGINS"
+register_tree plugins5 "$PLUGINS5"
+
+# --- version bumps (§4.2 / §5.2 step 2) -----------------------------------------
+export DISTDIR="$PD/distfiles"
+sh "$REPO/scripts/bump-ports.sh" "$MAIN" softether "$SE4" "$SE4DATE"
+if [ -n "$SE5" ]; then
+	sh "$REPO/scripts/bump-ports.sh" "$MAIN" softether5 "$SE5"
+else
+	log "no softether5 target given — the tree's pinned 5.x version stays"
+fi
+
+# --- phase 1: port packages (§5.2 step 4) ----------------------------------------
+# The marker separates THIS run's packages from any prior generation a
+# cached poudriere data dir may hold.
+MARKER="$PD/.last-run-marker"
+touch "$MARKER"
+MAIN_LIST=""
+for _o in security/softether security/softether5 devel/cpu_features; do
+	_oc_rel=$(origin_case "$MAIN" "$_o")
+	if [ -d "$MAIN/$_oc_rel" ]; then
+		MAIN_LIST="$MAIN_LIST $_oc_rel"
+	else
+		log "origin $_o absent from the ports tree — skipping (poudriere still pulls it as a declared dependency)"
+	fi
+done
+[ -n "$MAIN_LIST" ] || die "none of the SoftEther origins exist in the ports tree"
+log "bulk main tree:$MAIN_LIST"
+poudriere bulk -j "$JAIL" -p main $MAIN_LIST
+
+# --- seed repo: phase-1 packages for the plugin builds --------------------------
+# Mk/common.mk maps no PLUGIN_DEPENDS to RUN_DEPENDS, so poudriere sees the
+# plugin origin as zero-dependency; the plugin's own "package" target
+# resolves its dependency through pkg. Expose the phase-1 packages to the
+# jail as an indexed repo — deterministic regardless of poudriere's
+# internal package-repo wiring. (Mk/defaults.mk falls back to PKG= true
+# when pkg is absent in the jail, in which case the dependency check is a
+# silent no-op — the first CI run confirms which path is taken.)
+ALLDIR=$(find "$PD/packages/$JAIL" -maxdepth 3 -name All -type d 2>/dev/null | head -n1)
+[ -n "$ALLDIR" ] || die "no package directory under $PD/packages/$JAIL after the main bulk"
+rm -rf "$SEED"
+mkdir -p "$SEED"
+for _f in "$ALLDIR"/*.tbz "$ALLDIR"/*.pkg; do
+	[ -f "$_f" ] && cp "$_f" "$SEED/"
+done
+[ -n "$(ls -A "$SEED" 2>/dev/null)" ] || die "seed repo empty — the main bulk produced no packages"
+pkg repo "$SEED"
+log "seed repo indexed: $(ls "$SEED" | wc -l | tr -d ' ') files at $SEED"
+
+mkdir -p "$JAILROOT/usr/local/etc/pkg/repos"
+cat > "$JAILROOT/usr/local/etc/pkg/repos/softether-local.conf" <<CONF
+SoftEtherLocal: {
+	url: "file:///usr/local/seed-repo",
+	enabled: yes
+}
+CONF
+log "jail repo config written (SoftEtherLocal -> file:///usr/local/seed-repo)"
+
+# --- phase 2+3: plugin packages (§5.2 step 5) ------------------------------------
+log "bulk plugins tree: $PLUG_CAT/$PLUG_PORT -> os-softether (4.x)"
+poudriere bulk -j "$JAIL" -p plugins "$(origin_case "$PLUGINS" security/softether)"
+log "bulk plugins5 tree: $PLUG_CAT/$PLUG_PORT -> os-softether5 (5.x, patched)"
+poudriere bulk -j "$JAIL" -p plugins5 "$(origin_case "$PLUGINS5" security/softether)"
+
+# --- collect (§5.2 step 6) --------------------------------------------------------
+mkdir -p "$OUT"
+for _f in "$ALLDIR"/*.tbz "$ALLDIR"/*.pkg; do
+	if [ -f "$_f" ] && [ "$_f" -nt "$MARKER" ]; then
+		cp "$_f" "$OUT/"
+	fi
+done
+log "pkg-out contents:"
+ls -l "$OUT" || true
+log "done — series $SERIES ($TAG, FreeBSD $RELEASE, $ABI)"
