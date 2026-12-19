@@ -167,19 +167,30 @@ jobs:
             set -eu
             echo "build-packages: series ${{ matrix.version }} @ ${{ matrix.tag }} (${{ matrix.abi }}, FreeBSD ${{ matrix.freebsd_release }})"
             echo "build-packages: reason: ${{ inputs.reason }}"
-            # Locate the synced workspace inside the VM (the action rsyncs
-            # it in; the script resolves the repo root from its own path).
+            # Breadcrumbs: the job log needs admin rights this PAT does not
+            # hold, so every phase boundary emits an ::error annotation —
+            # run #4 showed the run: block dying with no trace at all, i.e.
+            # at or before the action's own `cd "$GITHUB_WORKSPACE"` prefix.
+            echo "::error::vm-trace-0: run block started"
+            # Locate the synced workspace inside the VM. The action rsyncs
+            # $HOME/work into the guest at the same absolute path; its
+            # `cd "$GITHUB_WORKSPACE"` prefix only lands there if the guest
+            # sshd accepts SendEnv — so also search the sync target
+            # directly (/home/<user>/work/<repo>/).
             SCRIPT=""
-            for d in "$PWD" "$HOME" /home/*/ ; do
+            for d in "$PWD" "$HOME" /home/*/ /home/*/work/*/ ; do
               [ -n "$SCRIPT" ] && break
               [ -f "${d}scripts/build-in-vm.sh" ] && SCRIPT="${d}scripts/build-in-vm.sh"
             done
-            [ -n "$SCRIPT" ] || { echo "build-packages: workspace not synced into the VM" >&2; exit 1; }
+            if [ -z "$SCRIPT" ]; then
+              echo "::error::vm-trace: workspace not synced into the VM (pwd=$PWD home=$HOME github_workspace=${GITHUB_WORKSPACE:-unset})"
+              exit 1
+            fi
             cd "$(dirname "$SCRIPT")/.."
+            echo "::error::vm-trace-2: script at $SCRIPT — cwd $PWD"
             # Trace into a file; on failure the last 25 lines are replayed
-            # as ::error annotations — the job-log endpoint needs admin
-            # rights this PAT does not hold, annotations are the channel
-            # that reads back (run #3 post-mortem).
+            # as ::error annotations (the only readable channel — run #3
+            # post-mortem).
             set +e
             sh -x scripts/build-in-vm.sh \
               "${{ matrix.version }}" \
@@ -191,9 +202,13 @@ jobs:
               "${{ matrix.se5_target }}" > /tmp/build-trace.log 2>&1
             rc=$?
             set -e
+            echo "::error::vm-trace-3: script exited rc=$rc"
             if [ "$rc" -ne 0 ]; then
-              echo "build-packages: vm step rc=$rc — replaying the trace tail"
-              tail -n 25 /tmp/build-trace.log | sed -e 's/%/%25/g' -e 's/^/::error::/'
+              if [ -f /tmp/build-trace.log ]; then
+                tail -n 25 /tmp/build-trace.log | sed -e 's/%/%25/g' -e 's/^/::error::vm-tail::/'
+              else
+                echo "::error::vm-trace: no trace file at /tmp/build-trace.log"
+              fi
               exit "$rc"
             fi
 
