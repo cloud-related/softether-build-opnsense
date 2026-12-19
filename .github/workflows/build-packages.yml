@@ -4,6 +4,11 @@
 # retention (§9).
 #
 # Triggers:
+#   * push to main touching a build input (scripts/, this workflow,
+#     versions.json) — a pushed fix rebuilds without anyone pressing
+#     anything, and no Actions token has to leave the editing side.
+#     state.json is deliberately NOT a path: the poller's own commit
+#     must not double-fire next to the dispatch it sends;
 #   * workflow_dispatch from check-upstream.yml with:
 #       series  comma-separated OPNsense series to build ("" = all active)
 #       reason  free text, echoed into the log and the publish commit
@@ -45,6 +50,12 @@
 name: build-packages
 
 on:
+  push:
+    branches: [main]
+    paths:
+      - "scripts/**"
+      - ".github/workflows/build-packages.yml"
+      - "versions.json"
   workflow_dispatch:
     inputs:
       series:
