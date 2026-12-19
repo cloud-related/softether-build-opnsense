@@ -19,7 +19,10 @@
 #      20.7-era source predates that logic and mimugmail distributes the
 #      plain os-softether (§4.1 build note);
 #   4. version bumps: scripts/bump-ports.sh for both trains (4.x and 5.x),
-#      with DISTDIR pointed at the controlled distfiles cache;
+#      with DISTDIR pointed at the controlled distfiles cache; an EMPTY
+#      target keeps the tree's pinned version (the bump is skipped) —
+#      state.json heads that carry a merge-commit subject are not
+#      versions, and the matrix job passes them through empty;
 #   5. poudriere: a jail for the row's FreeBSD release plus three
 #      null-mounted trees — main (opnsense/ports), plugins (pinned
 #      opnsense/plugins + overlay) and plugins5 (scratch copy carrying
@@ -50,11 +53,12 @@
 #     <freebsd-release>        base release, e.g. "15.1"
 #     <softether-target>       4.x version, e.g. "4.44-9807" (from state.json
 #                              head_subject; a leading "v"/trailing "-rtm"
-#                              is fine — bump-ports.sh strips them)
+#                              is fine — bump-ports.sh strips them). Empty
+#                              keeps the tree's pinned 4.x version.
 #     <softether-release-date> 4.x MASTER_SITES date, "YYYY.MM.DD", e.g.
 #                              "2025.04.16" (from state.json head_date)
 #     [softether5-target]      optional 5.x version, e.g. "5.2.5192"; when
-#                              omitted the tree's pinned version stays
+#                              empty the tree's pinned version stays
 #                              (the bump would no-op anyway)
 #
 # All derived state lives under /usr/local/poudriere (jails, ports trees,
@@ -68,7 +72,6 @@ set -eu
 
 die() { printf 'build-in-vm: error: %s\n' "$*" >&2; exit 1; }
 log() { printf 'build-in-vm: %s\n' "$*" >&2; }
-
 [ "$#" -ge 6 ] || die "usage: $0 <series> <tag> <abi> <freebsd-release> <softether-target> <softether-release-date> [softether5-target]"
 
 SERIES=$1
@@ -197,7 +200,7 @@ ensure_tree "$PLUGINS" https://github.com/opnsense/plugins "$TAG"
 # (the 26.1/14.3 and 26.7/15.1 pairings are never conflated — §2).
 BUILD_CONF="$TOOLSDIR/config/$SERIES/build.conf"
 [ -f "$BUILD_CONF" ] || die "no $BUILD_CONF — does opnsense/tools carry config/$SERIES at $TAG?"
-OS_PIN=$(awk -F= '/^OS[ \t]*\??=/{gsub(/[ \t"]/,\"\",$2); print $2; exit}' "$BUILD_CONF" | sed -e 's/-RELEASE$//')
+OS_PIN=$(awk -F= '/^OS[ \t]*\??=/{gsub(/[ \t"]/,"",$2); print $2; exit}' "$BUILD_CONF" | sed -e 's/-RELEASE$//')
 [ -n "$OS_PIN" ] || die "no OS?= pin in $BUILD_CONF"
 [ "$OS_PIN" = "$RELEASE" ] || die "build.conf pins OS $OS_PIN for series $SERIES, but the row asks for FreeBSD $RELEASE — series/release conflated"
 log "build.conf check: series $SERIES pairs with FreeBSD $RELEASE"
@@ -264,7 +267,11 @@ register_tree plugins5 "$PLUGINS5"
 
 # --- version bumps (§4.2 / §5.2 step 2) -----------------------------------------
 export DISTDIR="$PD/distfiles"
-sh "$REPO/scripts/bump-ports.sh" "$MAIN" softether "$SE4" "$SE4DATE"
+if [ -n "$SE4" ]; then
+	sh "$REPO/scripts/bump-ports.sh" "$MAIN" softether "$SE4" "$SE4DATE"
+else
+	log "no softether (4.x) target given — the tree's pinned 4.x version stays"
+fi
 if [ -n "$SE5" ]; then
 	sh "$REPO/scripts/bump-ports.sh" "$MAIN" softether5 "$SE5"
 else
