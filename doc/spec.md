@@ -1,6 +1,6 @@
 # SoftEther VPN Package Repository — Specification (`softether-build-opnsense`)
 
-*Revision 7 — plugin provenance resolved (removed upstream, preserved in `mimugmail/plugins`; overlay strategy; §4.1 premise corrected and variants renamed); §3/§4.1/§5.2/§6/§12 updated (2026-12-15). Decision history: §11.*
+*Revision 8 — plugin-variant build mechanism recorded (two null-mounted trees + in-jail seed repo; bare `PLUGIN_CONFLICTS`; `PLUGIN_DEVEL` normalisation); §4.1/§5.2/§12 updated and `scripts/build-in-vm.sh` seeded (2026-12-19). Decision history: §11.*
 
 ## 1. Overview & Objectives
 
@@ -116,9 +116,14 @@ The two SoftEther repos are watched on their **default-branch HEADs**: both trai
 * **Overlay strategy:** the build tree takes the framework (`Mk/`, other plugins) from the series' pinned `opnsense/plugins` tag and **overlays** `security/softether` from `mimugmail/plugins` into it (§5.2 step 1). The fork alone is 20.7-era framework and must not be used as the build tree.
 * **Plugin variants (mapping inverted by the corrected default):** build two plugin packages from the same preserved source:
   1. `os-softether` — **unpatched**, depends on `softether` (4.x): matches the preserved source and mimugmail's distribution.
-  2. `os-softether5` — patched `PLUGIN_DEPENDS= softether5` and `PLUGIN_CONFLICTS= os-softether`, sharing `/usr/local/etc/rc.d/softether` and GUI MVC files (renamed from `os-softether-stable`: with the 4.x default unpatched, "stable" no longer distinguishes the variants; the names now mirror the port names).
+  2. `os-softether5` — patched `PLUGIN_DEPENDS= softether5` and `PLUGIN_CONFLICTS= softether` (written **bare** — `Mk/plugins.mk` appends the `-devel` form and prefixes every entry with `os-` itself; the Revision 7 wording `os-softether` would double-prefix), sharing `/usr/local/etc/rc.d/softether` and GUI MVC files (renamed from `os-softether-stable`: with the 4.x default unpatched, "stable" no longer distinguishes the variants; the names now mirror the port names).
   * This allows OPNsense's plugin manager (`System -> Firmware -> Plugins`) to cleanly track dependencies without `pkg` solver conflicts.
-  * **Build note:** the two variants share one plugin origin, so they cannot both come from one poudriere bulk run. Build `os-softether` normally, then produce `os-softether5` from a patched copy of the plugin directory (renamed package origin) — either a second bulk run against a scratch plugins tree or post-processing with `pkg create`. Pick one during implementation and record it here (§12).
+  * **Build note (resolved in Revision 8):** the two variants share one plugin origin, so they cannot both come from one poudriere bulk run. Chosen mechanism: **two null-mounted plugins trees** — `plugins` (pinned tag + overlay) and a scratch copy `plugins5` carrying the `os-softether5` patch — one `poudriere bulk` run each; `pkg create` post-processing was rejected (it would bypass the framework's own packaging). Four framework facts drive this, all read from `Mk/plugins.mk`, `Mk/defaults.mk` and `Mk/common.mk` at tag `26.7.11`:
+    1. `PLUGIN_PREFIX?= os-` — the package name is `os-<PLUGIN_NAME>`; there is no separate origin rename, the rename **is** the `PLUGIN_NAME` patch (`softether` → `softether5`), applied to `plugins5` only.
+    2. `PLUGIN_DEVEL= yes` in the 26.x framework yields `os-softether-devel` (tier 4, `-devel` suffix). The 20.7-era preserved source predates that logic and mimugmail distributes the plain `os-softether`, so the overlay **normalises `PLUGIN_DEVEL` to empty** — a third, deliberate patch applied to both trees (grep-guarded: a no-op if the fork ever drops the variable).
+    3. `PLUGIN_CONFLICTS` entries are written **bare** (`softether`): the framework appends the `-devel` form and prefixes every entry with `os-` itself.
+    4. `Mk/common.mk` maps no `PLUGIN_DEPENDS` to `RUN_DEPENDS` — poudriere sees the plugin origin as zero-dependency, so the plugin's own `package` target (`pkg install -yA <dep>`) resolves its dependency through a **seed repo**: the phase-1 packages, indexed with `pkg repo`, exposed to the jail via a `pkg/repos` config. Without it the dependency step would silently no-op (`Mk/defaults.mk` falls back to `PKG= true` when pkg is absent in the jail).
+    `scripts/build-in-vm.sh` implements all of this; the first CI run verifies it end to end.
 
 ### 4.2 Dynamic Port Version Bumping
 * Because `opnsense/ports` frequently lags behind upstream SoftEther releases, a pre-build script (`scripts/bump-ports.sh`) will:
@@ -149,7 +154,7 @@ The two SoftEther repos are watched on their **default-branch HEADs**: both trai
 
 1. **Sync trees.** Clone/checkout `opnsense/tools`, `opnsense/ports`, `opnsense/plugins` at the series' shared point-release **tag** from `versions.json` (one tag, three repos — §2). The tools checkout supplies `config/<series>/build.conf` with the train's `OS?=` (FreeBSD release) and pinned dependency versions; `make update VERSION=` is not needed for package-only builds. Then overlay the plugin: fetch `mimugmail/plugins` and check out its `security/softether` directory into the plugins tree (§4.1 provenance) — the fork supplies the plugin, the tag supplies the framework.
 2. **Version bumps.** Apply `scripts/bump-ports.sh` and the `os-softether5` plugin patch (§4.1).
-3. **Poudriere setup.** Create (or restore from the cached image) a poudriere jail whose `OSRELEASE` matches the VM's FreeBSD release, with two ports trees: the synced `opnsense/ports` (main) and the synced `opnsense/plugins` (plugins).
+3. **Poudriere setup.** Create (or restore from the cached image) a poudriere jail whose `OSRELEASE` matches the VM's FreeBSD release, with **three** null-mounted ports trees: the synced `opnsense/ports` (main), the synced `opnsense/plugins` (plugins, overlay applied) and a scratch copy `plugins5` carrying the patched variant (§4.1 build note).
 4. **Compile port packages** (skipping base and kernel builds):
    ```sh
    poudriere bulk -j "${JAIL}" -p main \
@@ -158,9 +163,10 @@ The two SoftEther repos are watched on their **default-branch HEADs**: both trai
    Poudriere pulls declared dependencies (OpenSSL, etc.) automatically and reuses already-built dependency packages from its package cache, so repeated upstream-only rebuilds stay cheap.
 5. **Compile plugin packages** from the plugins tree:
    ```sh
-   poudriere bulk -j "${JAIL}" -p plugins security/softether   # → os-softether
+   poudriere bulk -j "${JAIL}" -p plugins  security/softether   # → os-softether
+   poudriere bulk -j "${JAIL}" -p plugins5 security/softether   # → os-softether5
    ```
-   Then build the patched `os-softether5` variant (see §4.1 build note).
+   The second bulk runs against `plugins5` — a scratch null-mounted copy carrying the patched variant (§4.1 build note). Before it, the phase-1 packages are indexed as a **seed repo** inside the jail so the plugin framework's dependency step resolves (`pkg install -yA softether` / `softether5`).
    *Fallback if poudriere proves awkward for the plugin tree:* build each plugin with its own `make package` inside the plugin directory under the OPNsense build framework — verify the exact invocation during implementation.
 6. **Collect** built `.pkg` files (poudriere package dirs for both trees + plugins output), run `pkg repo` over them, and write the result to `pkg-out/` in the workspace root — the action's two-way sync copies it back to the host runner for artifact upload.
 
@@ -252,6 +258,13 @@ Net: while the repo is public, the free tier is effectively unbounded for this d
 
 ## 11. Changes log
 
+### Revision 8 (2026-12-19) — plugin-variant build mechanism recorded; `build-in-vm.sh` seeded
+1. **§4.1 build note resolved:** two null-mounted plugins trees (`plugins` = pinned tag + overlay, and a scratch copy `plugins5` carrying the patched variant), one `poudriere bulk` run each; `pkg create` post-processing rejected (it would bypass the framework's own packaging). Framework facts recorded, all read from `Mk/plugins.mk` / `Mk/defaults.mk` / `Mk/common.mk` at tag `26.7.11`: `PLUGIN_PREFIX?= os-` (the rename **is** the `PLUGIN_NAME` patch); `PLUGIN_DEVEL= yes` → `os-softether-devel` in the 26.x framework (hence the overlay normalises `PLUGIN_DEVEL` to empty — a deliberate third patch, grep-guarded); bare `PLUGIN_CONFLICTS` entries; no `PLUGIN_DEPENDS→RUN_DEPENDS` mapping (hence the in-jail **seed repo** — phase-1 packages indexed with `pkg repo` — for the plugin's dependency step).
+2. **§4.1 variant bullet corrected:** `PLUGIN_CONFLICTS= softether` (bare), not `os-softether` — the framework prefixes `os-` itself.
+3. **§5.2 steps 3 & 5 updated** for the third tree and the seed-repo step; the `make package` fallback note stays.
+4. **§12:** the "exact plugin build invocation" item is resolved; new first-CI-run verification items added (jail pkg availability vs the `PKG= true` fallback, origin-case handling, stale jail package-DB versions, `Mk/devel.mk` interaction).
+5. **Seed:** `scripts/build-in-vm.sh` pushed (task slice 3) — one script per matrix row implementing §5.2 steps 1–6: tool guards (`pkg`/`git`/`poudriere`), jail with release cross-check, tag checkouts, `build.conf` `OS?=` guard, fork overlay with case-resolved paths, `PLUGIN_DEVEL` normalisation, `plugins5` patch (name/depends + bare conflicts), version bumps with `DISTDIR`, seed repo, three bulks, marker-filtered collect into `pkg-out/`.
+
 ### Revision 7 (2026-12-15) — plugin provenance resolved; §4.1 premise corrected
 1. **Upstream removal verified:** `opnsense/plugins` removed `security/softether` on 2025-08-29 (commit `8fc13983`, "security/softether: remove development plugin", cherry-picked into `stable/25.7`); absent from tags `26.1.11` and `26.7.11` (verified against the `security/` listings at both tags).
 2. **Preserved source confirmed:** `mimugmail/plugins` (fork; maintainer `m.muenz@gmail.com`; `PLUGIN_VERSION= 0.1`, `PLUGIN_DEVEL= yes`) carries `security/softether`; owner confirms mimugmail maintains/builds it (his `mimugmail/opn-repo` is the bug-tracker/build side; the fork itself has no `stable/26.x` branches and no workflows — the plugin directory is series-agnostic).
@@ -281,7 +294,7 @@ Net: while the repo is public, the free tier is effectively unbounded for this d
 
 ### Revision 3 (2026-12-15)
 1. **Two-repo topology:** §1 now defines `softether-build-opnsense` (FreeBSD/OPNsense) and `softether-build-linux` (Debian Trixie), with shared conventions and independent per-repo budgets.
-2. **New §8:** full mini-spec for the Debian repo — container builds, upstream-source packaging, apt signing, systemd unit, own check-upstream copy.
+2. **New §8:** full mini-spec for the Debian repo — container builds, upstream-source packaging, apt signing, systemd unit, its own `check-upstream` copy.
 3. **New §9:** retention policy — last two successful builds (`latest` + `previous`), per-tree mechanism, cost note; wired into the §5.3 publish step.
 4. **New §10:** free-tier accounting table (per-account vs. per-repo allowances).
 5. **§6:** new gotcha row — Pages 1 GB site limit vs. two-generation retention.
@@ -304,8 +317,9 @@ Net: while the repo is public, the free tier is effectively unbounded for this d
 
 * ~~Confirm the current concrete `v1.x.y` tag of `vmactions/freebsd-vm`~~ — **done:** `v1.6.1` (§5.1); re-confirm at each deliberate bump.
 * ~~Confirm the `26.1` / `26.7` branches exist in `opnsense/tools`, `opnsense/ports`, `opnsense/plugins`~~ — **done:** resolved to shared point-release tags `26.1.11` / `26.7.11` (§2); core recorded on `stable/26.1` / `stable/26.7`.
-* ~~Seed files~~ — **done:** `versions.json`, `state.json`, `scripts/bump-ports.sh` pushed in the Revision 6 commit (`fa1cb7c`); `scripts/build-in-vm.sh` in progress (task slice 3).
-* Confirm the exact plugin build invocation (poudriere plugins tree vs per-plugin `make package`) and record the choice in §4.1. **Seed status:** `build-in-vm.sh` overlays `security/softether` from `mimugmail/plugins` onto the pinned plugins tree and uses a patched copy for `os-softether5`; first CI run validates.
+* ~~Seed files~~ — **done:** `versions.json`, `state.json`, `scripts/bump-ports.sh` pushed in the Revision 6 commit (`fa1cb7c`); `scripts/build-in-vm.sh` pushed in the Revision 8 commit (task slice 3).
+* ~~Confirm the exact plugin build invocation (poudriere plugins tree vs per-plugin `make package`) and record the choice in §4.1.~~ — **done (Rev 8):** two null-mounted trees (`plugins` + patched `plugins5`) + the in-jail seed repo, recorded in the §4.1 build note; `scripts/build-in-vm.sh` implements it; the first CI run validates end to end.
+* First-CI-run verifications for the plugin build (all designed around in `build-in-vm.sh`): whether pkg exists inside the poudriere jail — if not, `Mk/defaults.mk`'s `PKG= true` fallback makes the dependency check a silent no-op (the package still builds; the seed repo then matters only for manifest correctness); whether poudriere normalises lowercase bulk origins against capitalised category directories (the script resolves the on-disk case itself via `origin_case`/`ls-tree`, so this is belt-and-braces); stale versions in the jail's persistent package DB across cached runs (cosmetic: manifest annotation only); whether `Mk/devel.mk` interferes with the normalised empty `PLUGIN_DEVEL`.
 * Verify the preserved plugin (v0.1, `PLUGIN_DEVEL= yes`, 20.7-era source) builds under the 26.x plugin framework — layout matches (verified), but `PLUGIN_DEVEL` handling and the framework's `Mk/` expectations need a real build.
 * Decide how the `os-softether` name/version collides with mimugmail's community repo (same package name, `PLUGIN_VERSION= 0.1`): rely on repo priority (§7 sets `priority: 10`), or bump the local version (e.g. `0.1_1`/`0.2`) so this repo wins or ties cleanly.
 * Confirm the role of `make update VERSION=` in `opnsense/tools` for single-port builds (§5.2). **Seed status:** not used — package-only builds; keep it that way unless CI shows otherwise.
