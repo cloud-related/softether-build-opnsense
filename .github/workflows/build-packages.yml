@@ -34,7 +34,8 @@
 # no longer in versions.json, sign with pkg repo inside a small FreeBSD VM
 # (Ubuntu runners ship no pkg), add repo.pub / index.html / .nojekyll, and
 # force-push the whole tree to gh-pages — whose history stays one commit,
-# which is also the retention store (§1 decision note).
+# which is also the retention store (§1 decision note). The status page's
+# table is filled per ABI from the assembled tree at publish time.
 #
 name: build-packages
 
@@ -232,6 +233,17 @@ jobs:
           # --- static files carried from the main checkout ---------------------
           cp ../index.html .
           cp ../.nojekyll .
+          # Fill the status page: last published generation per ABI (§1
+          # public-service posture — the page shows what this deploy holds).
+          {
+            for D in */latest; do
+              [ -d "$D" ] || continue
+              n=$(find "$D" -maxdepth 1 -name '*.pkg' | wc -l | tr -d ' ')
+              printf '<tr><td><code>%s</code></td><td>%s</td></tr>\n' "${D%/latest}" "$n"
+            done
+          } > ../status.fragment
+          sed -i '/<!--STATUS-->/r ../status.fragment' index.html
+          sed -i "s/__GENERATED__/$(date -u '+%Y-%m-%d %H:%M UTC')/" index.html
 
           # --- signing key: private key secret -> repo.pub ---------------------
           # pkg(8) signing keys are OpenSSH-format; derive the public key
