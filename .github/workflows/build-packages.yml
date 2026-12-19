@@ -14,8 +14,9 @@
 # entries, intersects them with the `series` input, and enriches each row
 # with the SoftEther versions recorded in state.json (head_subject of the
 # two upstreams; head_date becomes the 4.x MASTER_SITES date YYYY.MM.DD).
-# Empty/missing state is tolerated: the script keeps the tree's pinned
-# versions when a target is empty.
+# A head_subject only counts as a version when it looks like one; a
+# merge-commit subject is not a version and the row keeps the tree's
+# pinned versions (empty target = bump skipped in build-in-vm.sh).
 #
 # One matrix row = one FreeBSD VM run of scripts/build-in-vm.sh (§5.2):
 #   * host disk reclaimed first (.NET / Android / GHC / Docker, §5.1+§6)
@@ -84,6 +85,13 @@ jobs:
           se4=$(jq -r '.upstreams["SoftEtherVPN/SoftEtherVPN_Stable"] // {} | .head_subject // ""' state.json)
           se4d=$(jq -r '.upstreams["SoftEtherVPN/SoftEtherVPN_Stable"] // {} | .head_date // ""' state.json | cut -c1-10 | tr '-' '.')
           se5=$(jq -r '.upstreams["SoftEtherVPN/SoftEtherVPN"] // {} | .head_subject // ""' state.json)
+
+          # A head_subject only counts as a version when it looks like one
+          # ("v4.44-9807-rtm", "5.2.5192"); a merge-commit subject is not a
+          # version — the row then keeps the tree's pinned versions.
+          looks_version() { case "$1" in [0-9]*|v[0-9]*) return 0 ;; *) return 1 ;; esac; }
+          looks_version "$se4" || se4=""
+          looks_version "$se5" || se5=""
 
           include=$(jq -c --arg se4 "$se4" --arg se4d "$se4d" --arg se5 "$se5" '
             [.[] | {
