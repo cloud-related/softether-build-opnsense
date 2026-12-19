@@ -38,6 +38,10 @@
 # which is also the retention store (§1 decision note). The status page's
 # table is filled per ABI from the assembled tree at publish time.
 #
+# Hash format: this repo stores SHA-256 objects (new-repo default); the
+# publish job inits its local gh-pages repo with --object-format=sha256
+# so fetch/push do not die on "mismatched algorithms".
+#
 name: build-packages
 
 on:
@@ -203,7 +207,10 @@ jobs:
           SITE="$PWD/site"
           mkdir -p "$SITE"
           cd "$SITE"
-          git init -q -b gh-pages
+          # This repo stores SHA-256 objects (new-repo default). A plain
+          # `git init` lands on SHA-1 and the first fetch/push dies with
+          # "fatal: mismatched algorithms: client sha1; server sha256".
+          git init -b gh-pages --object-format=sha256
           git remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
           # Bring in the previous generation if it exists (first run: empty).
           git fetch -q --depth 1 origin gh-pages || true
