@@ -1,11 +1,12 @@
 # build-packages.yml — the builder (spec §5). check-upstream.yml dispatches
-# it (§3); it builds one row per active series and uploads pkg-out/ for the
-# publish job (§5.3). The publish job lands with task 6.
+# it (§3); it builds one row per active series, then assembles and publishes
+# the signed gh-pages package repository (§5.3) with two-generation
+# retention (§9).
 #
 # Triggers:
 #   * workflow_dispatch from check-upstream.yml with:
 #       series  comma-separated OPNsense series to build ("" = all active)
-#       reason  free text, echoed into the log for traceability
+#       reason  free text, echoed into the log and the publish commit
 #   * manual runs from the Actions tab (same inputs).
 #
 # Matrix rows come from versions.json (§2 — "adding 27.1 or retiring 26.1
@@ -28,6 +29,13 @@
 #     overlapping dispatches queue instead of racing on the same tree (§3);
 #   * pkg-out/ uploaded with retention-days: 1 (§5.3, §6 quota row).
 #
+# Publish (§5.3): on a fully successful wave, download every artifact into
+# one tree, rotate latest -> previous (§9 two generations), drop ABI dirs
+# no longer in versions.json, sign with pkg repo inside a small FreeBSD VM
+# (Ubuntu runners ship no pkg), add repo.pub / index.html / .nojekyll, and
+# force-push the whole tree to gh-pages — whose history stays one commit,
+# which is also the retention store (§1 decision note).
+#
 name: build-packages
 
 on:
@@ -44,6 +52,7 @@ on:
 
 permissions:
   contents: read
+  actions: read    # artifact upload/download with narrowed permissions
 
 jobs:
   # --- matrix resolution: versions.json + state.json -> one row per series ---
@@ -83,7 +92,6 @@ jobs:
 
           echo "include=$include" >> "$GITHUB_OUTPUT"
           echo "rows: $include"
-          echo "reason: ${REASON:-manual}"
 
   # --- one VM build per row ----------------------------------------------------
   build:
@@ -157,3 +165,115 @@ jobs:
           path: pkg-out/
           retention-days: 1
           if-no-files-found: error
+
+  # --- assemble, sign, force-push gh-pages (§5.3, §9) --------------------------
+  publish:
+    needs: [matrix, build]
+    if: always() && needs.build.result == 'success'
+    runs-on: ubuntu-latest
+    concurrency:
+      group: publish-gh-pages    # one publisher at a time
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      pages: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download every ABI's package tree
+        uses: actions/download-artifact@v4
+        with:
+          pattern: pkg-out-*
+          path: assembled/
+
+      - name: Assemble the gh-pages tree (§5.3, §9)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          SITE="$PWD/site"
+          mkdir -p "$SITE"
+          cd "$SITE"
+          git init -q -b gh-pages
+          git remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          # Bring in the previous generation if it exists (first run: empty).
+          git fetch -q --depth 1 origin gh-pages || true
+          git checkout -q -B gh-pages FETCH_HEAD 2>/dev/null || true
+
+          # --- rotate: the old latest becomes the previous generation (§9) ---
+          for L in */latest; do
+            [ -d "$L" ] || continue
+            P="${L%/*}/previous"
+            rm -rf "$P"
+            mv "$L" "$P"
+          done
+
+          # --- fresh latest from this wave's artifacts -------------------------
+          while IFS= read -r abi; do
+            [ -n "$abi" ] || continue
+            mkdir -p "$abi/latest"
+            found=0
+            for f in ../assembled/pkg-out-*-"$abi"/*.pkg; do
+              [ -f "$f" ] && { cp "$f" "$abi/latest/"; found=1; }
+            done
+            [ "$found" = 1 ] || echo "publish: warning: no packages for $abi"
+          done < <(jq -r '.[] | select(.status == "active") | .abi' ../versions.json)
+
+          # --- prune ABI dirs no longer in versions.json -----------------------
+          for D in */; do
+            [ -d "$D" ] || continue
+            abi="${D%/}"
+            if ! jq -e --arg a "$abi" '[.[] | select(.abi == $a)] | length > 0' ../versions.json >/dev/null 2>&1; then
+              echo "publish: pruning stale ABI dir $abi"
+              rm -rf "$D"
+            fi
+          done
+
+          # --- static files carried from the main checkout ---------------------
+          cp ../index.html .
+          cp ../.nojekyll .
+
+          # --- signing key: private key secret -> repo.pub ---------------------
+          # pkg(8) signing keys are OpenSSH-format; derive the public key
+          # with ssh-keygen (present on ubuntu-latest).
+          printf '%s\n' "${PKG_SIGNING_KEY}" > ../signing.key
+          chmod 600 ../signing.key
+          ssh-keygen -y -f ../signing.key > repo.pub
+
+          echo "publish: assembled tree:"
+          find . -maxdepth 2 -name '*.pkg' | head -20
+          du -sh .
+
+      - name: Sign the repository (pkg repo in a FreeBSD VM, §5.3)
+        uses: vmactions/freebsd-vm@v1.6.1
+        with:
+          release: 15.2          # pkg repo is ABI-agnostic; any base works
+          mem: 2048
+          run: |
+            set -eu
+            command -v pkg >/dev/null 2>&1 || export PATH="$PATH:/usr/sbin"
+            command -v pkg >/dev/null 2>&1 || { echo "publish: pkg(8) missing in the VM" >&2; exit 1; }
+            pkg repo -f -o "$PWD/site" -s "$PWD/signing.key" "$PWD/site"
+            ls -l site/meta.conf site/packagesite.* site/repo.pub
+
+      - name: Force-push gh-pages
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          cd site
+          if [ -z "$(git status --porcelain)" ]; then
+            echo "publish: tree identical — nothing to push"
+            exit 0
+          fi
+          git -c user.name="github-actions[bot]" \
+              -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+              add -A
+          git -c user.name="github-actions[bot]" \
+              -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+              commit -m "publish: ${GITHUB_RUN_ID} — ${{ inputs.reason }}"
+          git push -f origin gh-pages
+          # Site-size log: the §6 gotcha row asks for visibility on the
+          # Pages 1 GB budget.
+          du -sh . --exclude=.git
+          du -sh */ */latest */previous 2>/dev/null || true
