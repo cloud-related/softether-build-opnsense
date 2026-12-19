@@ -1,6 +1,6 @@
 # SoftEther VPN Package Repository — Specification (`softether-build-opnsense`)
 
-*Revision 8 — plugin-variant build mechanism recorded (two null-mounted trees + in-jail seed repo; bare `PLUGIN_CONFLICTS`; `PLUGIN_DEVEL` normalisation); §4.1/§5.2/§12 updated and `scripts/build-in-vm.sh` seeded (2026-12-19). Decision history: §11.*
+*Revision 9 — CI hardening after the first four failed runs: `actions/checkout@v7` (SHA-256 repo init fix, checkout#1843), publish-job `actions: read`, and the push-to-main trigger recorded (§3, §5.1, §5.3, §6); run #3 is the first live end-to-end attempt (2026-12-19). Decision history: §11.*
 
 ## 1. Overview & Objectives
 
@@ -106,6 +106,9 @@ The two SoftEther repos are watched on their **default-branch HEADs**: both trai
   * Commits updated `state.json` and dispatches `build-packages.yml` with the affected matrix targets.
 * **Concurrency:** `build-packages.yml` uses a per-ABI `concurrency` group (`concurrency: build-${{ matrix.abi }}`, `cancel-in-progress: false`) so overlapping dispatches queue instead of racing on the same package tree.
 
+### Build-input trigger (push to `main`)
+`build-packages.yml` also fires on `push` to `main` touching a build input — `scripts/**`, the workflow itself, or `versions.json` — so a pushed CI fix rebuilds without anyone pressing anything, and no Actions token has to leave the editing side. `state.json` is deliberately **not** a path: the poller's own commit must not double-fire next to the dispatch it sends. *(Implemented 2026-12-19, commit `3af1bc1`; recorded here in Revision 9.)*
+
 ---
 
 ## 4. Packaging & Port Customization Requirements
@@ -141,6 +144,7 @@ The two SoftEther repos are watched on their **default-branch HEADs**: both trai
 ### 5.1 Runner & VM Environment
 * **Host Runner:** `ubuntu-latest` (KVM hardware acceleration enabled — GitHub-hosted Linux runners expose `/dev/kvm`).
 * **Action pinning:** `vmactions/freebsd-vm` is pinned to **`v1.6.1`** (verified 2026-12-15; inputs confirmed: `release`, `mem`, `envs`, `prepare`, `run`, two-way workspace sync with `copyback: true` by default). Note: v1.6.1 defaults to **FreeBSD 15.2 when `release:` is omitted** — always set `release:` explicitly from `versions.json`. Bump the pin deliberately.
+* **Checkout pinning:** every `actions/checkout` is pinned to **`@v7`**. This repo stores **SHA-256 objects** (new-repo default); `actions/checkout@v4` inits the workspace as SHA-1 and dies on this with `couldn't find remote ref <sha>` + git exit 128 (checkout issue #1843, still open — fix PR #1945 unmerged). **v6.0.3 fixed init** (PR #2439, 2026-06-02), so @v7 is the floor. Every other git consumer must speak SHA-256 too: the publish job inits its local `gh-pages` repo with `--object-format=sha256`, and the plugin-fork overlay is a **clone+copy** (a `git fetch` across hash algorithms is fatal).
 * **Host Disk Reclamation:** Purge pre-installed SDKs (`/usr/share/dotnet`, `/usr/local/lib/android`, `/opt/ghc`, unused Docker images) prior to VM boot. Target ≥ 28 GB free; since `ubuntu-latest` offers only ~30 GB after the standard purge, add a **fail-fast disk guard** (`df` check after boot, warn/fail under threshold) rather than trusting the purge alone.
 * **Nested FreeBSD VM:** `vmactions/freebsd-vm`
   * `release`: Mapped from `versions.json` (`14.3` or `15.1`; the action matches the newest available release, easing the 15.1→15.2 move for 27.1)
@@ -175,7 +179,7 @@ The two SoftEther repos are watched on their **default-branch HEADs**: both trai
 ### 5.3 Repository Signing & Publishing
 * **Artifact Handoff:** Matrix jobs upload `pkg-out/` (the workspace-root directory §5.2 step 6 writes and the VM sync copies back) as short-lived workflow artifacts (`retention-days: 1`).
 * **Repo Generation (`publish` job):**
-  * Job permissions: `contents: write` and `pages: write` (needed for the force-push to `gh-pages`).
+  * Job permissions: `contents: write`, `pages: write` (the force-push to `gh-pages`) **and `actions: read`** — a job-level `permissions` block *replaces* the workflow-level one, so the artifact download would fail without it.
   * **`pkg` tooling:** GitHub's Ubuntu runners do **not** ship `pkg`. Either `apt-get install pkg` on the host or run the `pkg repo` step inside a FreeBSD VM. Do not assume it is present.
   * Downloads all ABI folders into a single tree (`FreeBSD:14:amd64/latest/`, `FreeBSD:15:amd64/latest/`).
   * Generates `meta.conf` and `packagesite.pkg` via `pkg repo` signed with an RSA private key stored in GitHub Actions Secret `PKG_SIGNING_KEY`.
@@ -196,6 +200,7 @@ The two SoftEther repos are watched on their **default-branch HEADs**: both trai
 | **Nested-VM build time** | Cold builds can exceed 90 min per matrix job; naive 6-hourly full rebuilds would dominate the minute budget. | Polling is SHA-diff only (no builds); rebuilds fire only on real upstream changes; poudriere reuses dependency packages; per-ABI concurrency queues rather than stacks runs. |
 | **`pkg` missing on Ubuntu runners** | The publish step cannot run `pkg repo` out of the box. | `apt-get install pkg` on the host, or run signing inside a FreeBSD VM (see §5.3). |
 | **Floating action tag** | `freebsd-vm@v1`-style refs can move or not exist; v1.6.1 defaults to FreeBSD 15.2 when `release:` is omitted. | Pin `vmactions/freebsd-vm@v1.6.1`; always set `release:` from `versions.json`; bump deliberately. |
+| **SHA-256 object store** | The repo stores SHA-256 objects; a SHA-1 client dies on it — `couldn't find remote ref` in `checkout@v4`, `mismatched algorithms: client sha1; server sha256` in a cross-algorithm fetch. | Pin `actions/checkout@v7` (v6.0.3+ fixes init); `git init --object-format=sha256` for any local repo talking to it; clone+copy instead of fetch across algorithms. |
 | **Tag/series drift** | A series' pinned point tag can go missing (retired train) or a new point tag can land upstream. | A missing tag fails the job loudly; a new point tag supersedes the pin via `check-upstream.yml`; retiring a series is a `versions.json` edit, never a YAML edit. |
 | **Plugin removed upstream** | `security/softether` is absent from the pinned `opnsense/plugins` tags — a tag-only checkout loses the GUI wrapper. | Overlay the preserved directory from `mimugmail/plugins` onto the pinned plugins tree (§4.1, §5.2 step 1); watch the fork for changes (§3). |
 | **Pages 1 GB site limit vs. two-generation retention** | A force-pushed static tree holding two full package generations grows toward the per-site limit. | Packages are small (~5–20 MB each); prune to exactly two generations (§9) and have the publish job log the resulting site size. |
@@ -257,6 +262,13 @@ Net: while the repo is public, the free tier is effectively unbounded for this d
 ---
 
 ## 11. Changes log
+
+### Revision 9 (2026-12-19) — CI hardening after the first four failed runs
+1. **Root cause of all four failed runs (build-packages #1–#2, check-upstream #1–#2):** `actions/checkout@v4` inits the workspace as SHA-1; this repo stores SHA-256 objects, so the fetch dies `couldn't find remote ref <sha>` + git exit 128 (checkout#1843; fix PR #1945 unmerged). **Fix:** `actions/checkout@v7` everywhere — v6.0.3 shipped "Fix checkout init for SHA-256 repositories" (PR #2439, 2026-06-02) — commits `c7545c0` (build-packages) + `50c3d04` (check-upstream). Run #3 on `c7545c0` is the first live end-to-end attempt.
+2. **§3:** the push-to-main trigger on build inputs (`scripts/**`, the workflow, `versions.json`; `state.json` excluded) recorded — implemented at `3af1bc1`, self-driven CI iteration with no Actions token on the editing side.
+3. **§5.1:** checkout pinning recorded (@v7 floor, SHA-256 rationale); the fork-overlay clone+copy rule restated for the same reason.
+4. **§5.3:** publish-job permissions gain `actions: read` — the job-level block replaces the workflow-level one, so `download-artifact` would fail without it.
+5. **§6:** new gotcha row — SHA-256 object store.
 
 ### Revision 8 (2026-12-19) — plugin-variant build mechanism recorded; `build-in-vm.sh` seeded
 1. **§4.1 build note resolved:** two null-mounted plugins trees (`plugins` = pinned tag + overlay, and a scratch copy `plugins5` carrying the patched variant), one `poudriere bulk` run each; `pkg create` post-processing rejected (it would bypass the framework's own packaging). Framework facts recorded, all read from `Mk/plugins.mk` / `Mk/defaults.mk` / `Mk/common.mk` at tag `26.7.11`: `PLUGIN_PREFIX?= os-` (the rename **is** the `PLUGIN_NAME` patch); `PLUGIN_DEVEL= yes` → `os-softether-devel` in the 26.x framework (hence the overlay normalises `PLUGIN_DEVEL` to empty — a deliberate third patch, grep-guarded); bare `PLUGIN_CONFLICTS` entries; no `PLUGIN_DEPENDS→RUN_DEPENDS` mapping (hence the in-jail **seed repo** — phase-1 packages indexed with `pkg repo` — for the plugin's dependency step).
