@@ -171,13 +171,18 @@ register_tree() {
 
 # --- poudriere configuration (§5.2 step 3) --------------------------------------
 mkdir -p /usr/local/etc "$PD/distfiles" "$PD/ports" "$PD/jails"
+# BASEFS anchors poudriere's jail roots: jail.sh computes JAILMNT as
+# ${BASEFS}/jails/<name> and dies ("Please provide a BASEFS variable in
+# your poudriere.conf") without it — run #7. Pointing it at $PD puts the
+# jail root exactly on $JAILROOT above.
 cat > /usr/local/etc/poudriere.conf <<CONF
 FREEBSD_HOST=ftp.freebsd.org
+BASEFS=$PD
 POUDRIERE_DATA=$PD
 DISTFILES_CACHE=$PD/distfiles
 NO_ZFS=yes
 CONF
-log "poudriere.conf written (NO_ZFS, DISTFILES_CACHE=$PD/distfiles)"
+log "poudriere.conf written (BASEFS=$PD, NO_ZFS, DISTFILES_CACHE=$PD/distfiles)"
 
 # --- jail (§5.2 step 3) ----------------------------------------------------------
 if poudriere jail -l 2>/dev/null | awk 'NR>1 {print $1}' | grep -qx "$JAIL"; then
@@ -318,8 +323,13 @@ poudriere bulk -j "$JAIL" -p main $MAIN_LIST
 # internal package-repo wiring. (Mk/defaults.mk falls back to PKG= true
 # when pkg is absent in the jail, in which case the dependency check is a
 # silent no-op — the first CI run confirms which path is taken.)
-ALLDIR=$(find "$PD/packages/$JAIL" -maxdepth 3 -name All -type d 2>/dev/null | head -n1)
-[ -n "$ALLDIR" ] || die "no package directory under $PD/packages/$JAIL after the main bulk"
+# poudriere names the package dir <jail>-<arch>/<portsname>/All (older
+# releases: <jail>/<portsname>/All); a cached data dir can hold earlier
+# generations' plugin trees too, so the main-tree match is what matters.
+JAILPKG=$(find "$PD/packages" -maxdepth 1 -type d \( -name "${JAIL}-*" -o -name "$JAIL" \) 2>/dev/null | head -n1)
+[ -n "$JAILPKG" ] || die "no package dir for jail $JAIL under $PD/packages after the main bulk"
+ALLDIR=$(find "$JAILPKG" -maxdepth 3 -type d -name All 2>/dev/null | grep -F "/main/All" | head -n1)
+[ -n "$ALLDIR" ] || die "no main package dir under $JAILPKG after the main bulk"
 rm -rf "$SEED"
 mkdir -p "$SEED"
 for _f in "$ALLDIR"/*.tbz "$ALLDIR"/*.pkg; do
