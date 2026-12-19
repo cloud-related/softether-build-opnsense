@@ -176,14 +176,26 @@ jobs:
             done
             [ -n "$SCRIPT" ] || { echo "build-packages: workspace not synced into the VM" >&2; exit 1; }
             cd "$(dirname "$SCRIPT")/.."
-            sh scripts/build-in-vm.sh \
+            # Trace into a file; on failure the last 25 lines are replayed
+            # as ::error annotations — the job-log endpoint needs admin
+            # rights this PAT does not hold, annotations are the channel
+            # that reads back (run #3 post-mortem).
+            set +e
+            sh -x scripts/build-in-vm.sh \
               "${{ matrix.version }}" \
               "${{ matrix.tag }}" \
               "${{ matrix.abi }}" \
               "${{ matrix.freebsd_release }}" \
               "${{ matrix.se4_target }}" \
               "${{ matrix.se4_date }}" \
-              "${{ matrix.se5_target }}"
+              "${{ matrix.se5_target }}" > /tmp/build-trace.log 2>&1
+            rc=$?
+            set -e
+            if [ "$rc" -ne 0 ]; then
+              echo "build-packages: vm step rc=$rc — replaying the trace tail"
+              tail -n 25 /tmp/build-trace.log | sed -e 's/%/%25/g' -e 's/^/::error::/'
+              exit "$rc"
+            fi
 
       - name: Upload package tree (§5.3)
         uses: actions/upload-artifact@v4
