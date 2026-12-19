@@ -172,18 +172,22 @@ jobs:
             # run #4 showed the run: block dying with no trace at all, i.e.
             # at or before the action's own `cd "$GITHUB_WORKSPACE"` prefix.
             echo "::error::vm-trace-0: run block started"
-            # Locate the synced workspace inside the VM. The action rsyncs
-            # $HOME/work into the guest at the same absolute path; its
-            # `cd "$GITHUB_WORKSPACE"` prefix only lands there if the guest
-            # sshd accepts SendEnv — so also search the sync target
-            # directly (/home/<user>/work/<repo>/).
+            # Locate the synced workspace inside the VM. Run #5 proved:
+            # SendEnv works (GITHUB_WORKSPACE arrives), the guest user is
+            # root (home=/root) and the repo lands nested under the sync
+            # target, so the old glob list missed it. Extend the list and
+            # fall back to a filesystem sweep.
             SCRIPT=""
-            for d in "$PWD" "$HOME" /home/*/ /home/*/work/*/ ; do
+            for d in "$PWD" "$HOME" "$HOME"/work/*/ /home/*/ /home/*/work/*/ /vmwork/ /vmwork/*/ ; do
               [ -n "$SCRIPT" ] && break
-              [ -f "${d}scripts/build-in-vm.sh" ] && SCRIPT="${d}scripts/build-in-vm.sh"
+              [ -f "${d%/}/scripts/build-in-vm.sh" ] && SCRIPT="${d%/}/scripts/build-in-vm.sh"
             done
             if [ -z "$SCRIPT" ]; then
-              echo "::error::vm-trace: workspace not synced into the VM (pwd=$PWD home=$HOME github_workspace=${GITHUB_WORKSPACE:-unset})"
+              SCRIPT="$(find / -maxdepth 6 -type f -path '*/scripts/build-in-vm.sh' 2>/dev/null | head -n 1)"
+            fi
+            echo "::error::vm-trace-1: locator pwd=$PWD home=$HOME found=${SCRIPT:-NONE}"
+            if [ -z "$SCRIPT" ]; then
+              echo "::error::vm-trace: workspace not synced into the VM — find swept / (maxdepth 6), no scripts/build-in-vm.sh anywhere"
               exit 1
             fi
             cd "$(dirname "$SCRIPT")/.."
