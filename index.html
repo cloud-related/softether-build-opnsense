@@ -1,0 +1,93 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SoftEther VPN packages for OPNsense</title>
+<style>
+  :root { --ink: #1c2733; --mut: #5b6b7b; --line: #d7dee6; --bg: #f6f8fa; --acc: #2563eb; }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+         color: var(--ink); background: var(--bg); line-height: 1.55; }
+  main { max-width: 860px; margin: 0 auto; padding: 2rem 1.25rem 3rem; }
+  h1 { font-size: 1.6rem; margin: 0 0 .25rem; }
+  h2 { font-size: 1.15rem; margin: 2rem 0 .5rem; border-bottom: 1px solid var(--line); padding-bottom: .25rem; }
+  p.sub { color: var(--mut); margin: 0 0 1.5rem; }
+  .card { background: #fff; border: 1px solid var(--line); border-radius: 8px; padding: 1rem 1.25rem; margin: .75rem 0; }
+  code, pre { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .92em; }
+  pre { background: #0f172a; color: #e2e8f0; padding: .75rem 1rem; border-radius: 6px; overflow-x: auto; }
+  table { border-collapse: collapse; width: 100%; background: #fff; }
+  th, td { border: 1px solid var(--line); padding: .4rem .6rem; text-align: left; }
+  th { background: var(--bg); }
+  a { color: var(--acc); }
+  footer { color: var(--mut); font-size: .85rem; margin-top: 2.5rem; }
+  .note { color: var(--mut); font-size: .92em; }
+</style>
+</head>
+<body>
+<main>
+  <h1>SoftEther VPN packages for OPNsense</h1>
+  <p class="sub">A free, community package repository: signed <code>pkg</code> builds for
+  OPNsense 26.1 / 26.7 trains on FreeBSD 14 &amp; 15, rebuilt automatically when upstream moves.</p>
+
+  <h2>What is here</h2>
+  <div class="card">
+    <p>One signed <code>pkg</code> repository per ABI, published from
+    <a href="https://github.com/cloud-related/softether-build-opnsense">softether-build-opnsense</a>:</p>
+    <ul>
+      <li><code>softether</code> — SoftEther VPN 4.x RTM (the stable train)</li>
+      <li><code>softether5</code> — SoftEther VPN 5.x (stable/developer train)</li>
+      <li><code>os-softether</code> — OPNsense GUI wrapper plugin for 4.x</li>
+      <li><code>os-softether5</code> — OPNsense GUI wrapper plugin for 5.x</li>
+    </ul>
+    <p class="note">4.x and 5.x install to the same binary paths and conflict with each other:
+    install one train, not both.</p>
+  </div>
+
+  <h2>Add the repository (two files)</h2>
+  <div class="card">
+    <p><strong>1.</strong> Download the public key to
+    <code>/usr/local/etc/ssl/certs/softether-repo.pub</code>
+    (it is published at <a href="repo.pub">repo.pub</a> on this site).</p>
+    <p><strong>2.</strong> Create <code>/usr/local/etc/pkg/repos/SoftEther.conf</code>:</p>
+<pre>SoftEther: {
+  url: "https://cloud-related.github.io/softether-build-opnsense/${ABI}/latest",
+  signature_type: "PUBKEY",
+  pubkey: "/usr/local/etc/ssl/certs/softether-repo.pub",
+  enabled: yes,
+  priority: 10
+}</pre>
+    <p><strong>3.</strong> Install: <code>pkg install -y os-softether5</code>
+    (or <code>os-softether</code> for the 4.x train).</p>
+    <p class="note">The previous build generation is pinned via the same two files with
+    <code>/previous</code> instead of <code>/latest</code> in the URL — one-click rollback
+    while a fix lands.</p>
+  </div>
+
+  <h2>Firewall notes</h2>
+  <div class="card">
+    <ul>
+      <li>SoftEther's default listener is port <strong>443</strong>, which collides with the
+      OPNsense WebGUI — move it to <strong>TCP 5555</strong> (or any free port).</li>
+      <li>For a local bridge, give SoftEther a <strong>dedicated physical NIC</strong>:
+      bridging to an interface that already carries an IP loops on FreeBSD.</li>
+    </ul>
+  </div>
+
+  <h2>Last published build</h2>
+  <table>
+    <thead><tr><th>ABI</th><th>packages in <code>latest/</code></th></tr></thead>
+    <tbody><!--STATUS-->
+    </tbody>
+  </table>
+  <p class="note" id="generated">Generated __GENERATED__ by the publish job; two generations
+  (<code>latest</code> + <code>previous</code>) are always kept.</p>
+
+  <footer>
+    softether-build-opnsense — built by GitHub Actions on every upstream change
+    (SoftEther 4.x/5.x HEADs, the plugin fork, and OPNsense point-release tags).
+    Specification: <a href="https://github.com/cloud-related/softether-build-opnsense/blob/main/doc/spec.md">doc/spec.md</a>.
+  </footer>
+</main>
+</body>
+</html>
