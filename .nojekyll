@@ -1,0 +1,3 @@
+</parameter>
+<parameter=message>
+pages: add .nojekyll so the served tree is not mangled (§5.3)
