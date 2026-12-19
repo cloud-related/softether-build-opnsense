@@ -45,7 +45,10 @@
 #
 # Hash format: this repo stores SHA-256 objects (new-repo default); the
 # publish job inits its local gh-pages repo with --object-format=sha256
-# so fetch/push do not die on "mismatched algorithms".
+# so fetch/push do not die on "mismatched algorithms". checkout@v4 has
+# the same problem one level up — it inits the workspace as SHA-1 and
+# dies with "couldn't find remote ref" on a SHA-256 repo (checkout
+# issue #1843); v6.0.3 fixed init, so every checkout here is @v7.
 #
 name: build-packages
 
@@ -78,7 +81,7 @@ jobs:
     outputs:
       include: ${{ steps.set.outputs.include }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Resolve build rows
         id: set
@@ -129,7 +132,7 @@ jobs:
       matrix:
         include: ${{ fromJson(needs.matrix.outputs.include) }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Reclaim host disk (§5.1, §6)
         run: |
@@ -201,8 +204,9 @@ jobs:
     permissions:
       contents: write
       pages: write
+      actions: read     # download-artifact; the job block replaces the top-level one
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Download every ABI's package tree
         uses: actions/download-artifact@v4
