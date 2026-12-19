@@ -1,1 +1,31 @@
-{"upstreams":{"SoftEtherVPN/SoftEtherVPN_Stable":{"train":"4.x-rtm","watch":"default-branch-head","head":"ed17437af9719ac66acab30faa29e375d613c35f","head_date":"2025-04-16T06:11:53Z","head_subject":"v4.44-9807-rtm"},"SoftEtherVPN/SoftEtherVPN":{"train":"5.x","watch":"default-branch-head","head":"b930bfa4cde79b63e582694a89aa0f33d0e2c2a4","head_date":"2026-12-09T17:53:34Z","head_subject":"Merge pull request #2328 from fdefilippo/italian-translation"}},"opnsense_series_tags_seen":{"26.1":"26.1.11","26.7":"26.7.11"},"last_run":"2026-12-15T00:00:00Z","last_upstream_change":"2026-12-15T00:00:00Z"}
+{
+  "upstreams": {
+    "SoftEtherVPN/SoftEtherVPN_Stable": {
+      "train": "4.x-rtm",
+      "watch": "default-branch-head",
+      "head": "ed17437af9719ac66acab30faa29e375d613c35f",
+      "head_date": "2025-04-16T06:11:53Z",
+      "head_subject": "v4.44-9807-rtm"
+    },
+    "SoftEtherVPN/SoftEtherVPN": {
+      "train": "5.x",
+      "watch": "default-branch-head",
+      "head": "b930bfa4cde79b63e582694a89aa0f33d0e2c2a4",
+      "head_date": "2026-12-09T17:53:34Z",
+      "head_subject": "Merge pull request #2328 from fdefilippo/italian-translation"
+    },
+    "mimugmail/plugins": {
+      "train": "plugin",
+      "watch": "default-branch-head",
+      "head": "4fe7f51bc25f93a46b0659db4411c2055e05163d",
+      "head_date": "2020-07-24T07:11:12Z",
+      "head_subject": "Merge pull request #1 from opnsense/master"
+    }
+  },
+  "opnsense_series_tags_seen": {
+    "26.1": "26.1.11",
+    "26.7": "26.7.11"
+  },
+  "last_run": "2026-12-19T19:11:47Z",
+  "last_upstream_change": "2026-12-19T19:11:47Z"
+}
