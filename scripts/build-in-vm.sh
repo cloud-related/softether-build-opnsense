@@ -304,7 +304,7 @@ git clone --depth 1 --branch "$TAG" https://github.com/opnsense/core "$CORE_SIBL
 # conflated — §2).
 BUILD_CONF="$TOOLSDIR/config/$SERIES/build.conf"
 [ -f "$BUILD_CONF" ] || die "no $BUILD_CONF — does opnsense/tools carry config/$SERIES at $TAG?"
-OS_PIN=$(awk -F= '/^OS[ \t]*\??=/{gsub(/[ \t"]/"","",$2); print $2; exit}' "$BUILD_CONF" | sed -e 's/-RELEASE$//')
+OS_PIN=$(awk -F= '/^OS[ \t]*\??=/{gsub(/[ \t"]/,"",$2); print $2; exit}' "$BUILD_CONF" | sed -e 's/-RELEASE$//')
 [ -n "$OS_PIN" ] || die "no OS?= pin in $BUILD_CONF"
 [ "${OS_PIN%%.*}" = "${RELEASE%%.*}" ] || die "build.conf pins OS $OS_PIN for series $SERIES, but the row asks for FreeBSD $RELEASE — series/release conflated"
 if [ "$OS_PIN" = "$RELEASE" ]; then
