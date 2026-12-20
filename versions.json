@@ -2,7 +2,7 @@
   {
     "version": "26.1",
     "abi": "FreeBSD:14:amd64",
-    "freebsd_release": "14.3",
+    "freebsd_release": "14.5",
     "openssl": "3.0.21",
     "tag": "26.1.11",
     "status": "active"
