@@ -39,8 +39,8 @@
 #                      exposed to the jail — the plugin framework declares
 #                      no RUN_DEPENDS (Mk/common.mk has no mapping), so
 #                      poudriere sees a zero-dependency origin and the
-#                      plugin's own "pkg install -yA <dep>" step needs
-#                      this repo to resolve its dependency;
+#                      plugin's own "package" target resolves its
+#                      dependency through pkg;
 #        bulk plugins  security/softether -> os-softether  (4.x)
 #        bulk plugins5 security/softether -> os-softether5 (5.x, patched);
 #   7. collect: every package THIS run produced (newer than the run
@@ -129,6 +129,30 @@ fi
 
 # --- helpers -------------------------------------------------------------------
 
+# dump_bulk_log <mastername> <port-path> — tail the newest bulk build's
+# log for one port into the job trace. poudriere's own tail (what the
+# annotation window keeps, ~1.5k chars) usually ends at "Skipping …:
+# Dependent port … failed" — the reason sits earlier, in the port's
+# build.log inside the VM. Run #12: ports-mgmt/pkg failed in 5 s on the
+# 14.x row with the cause outside the window.
+dump_bulk_log() {
+	_dbl_mn=$1
+	_dbl_pp=$2
+	_dbl_root="$PD/logs/bulk/$_dbl_mn"
+	[ -d "$_dbl_root" ] || return 0
+	_dbl_new=$(ls -1t "$_dbl_root" 2>/dev/null | head -n1)
+	[ -n "$_dbl_new" ] || return 0
+	_dbl_log="$_dbl_root/$_dbl_new/logs/$_dbl_pp/build.log"
+	if [ -f "$_dbl_log" ]; then
+		log "tail of $_dbl_log (newest build $_dbl_new):"
+		tail -n 12 "$_dbl_log" 2>/dev/null || true
+	else
+		log "no build.log at $_dbl_log — newest build dir $_dbl_new:"
+		ls "$_dbl_root/$_dbl_new/logs/$_dbl_pp" 2>/dev/null | head -n 10 || true
+	fi
+	return 0
+}
+
 # origin_case <tree> <origin> — rewrite an origin to the tree's on-disk
 # category case (FreeBSD ports trees capitalise category directories, and
 # opnsense/ports + opnsense/plugins do the same; bulk gets the real case).
@@ -198,7 +222,7 @@ pick_release() {
 	log "FreeBSD $_pk_w is pruned from the release mirror — probing same-major minors"
 	_pk_best=
 	_pk_i=0
-	while [ "$_pk_i" -le 20 ]; do
+	while [ "$_pk_i" -le 20 ]; then
 		if release_available "${_pk_major}.${_pk_i}-RELEASE"; then
 			_pk_best="${_pk_major}.${_pk_i}"
 		fi
@@ -212,7 +236,7 @@ pick_release() {
 # --- poudriere configuration (§5.2 step 3) --------------------------------------
 mkdir -p /usr/local/etc "$PD/distfiles" "$PD/ports" "$PD/jails"
 # BASEFS anchors poudriere's jail roots: jail.sh computes JAILMNT as
-# ${BASEFS}/jails/<name> and dies ("Please provide a BASEFS variable in
+# ${BASEFS}/jails/<name} and dies ("Please provide a BASEFS variable in
 # your poudriere.conf") without it — run #7. Pointing it at $PD puts the
 # jail root exactly on $JAILROOT above.
 cat > /usr/local/etc/poudriere.conf <<CONF
@@ -361,7 +385,13 @@ for _o in security/softether security/softether5 devel/cpu_features; do
 done
 [ -n "$MAIN_LIST" ] || die "none of the SoftEther origins exist in the ports tree"
 log "bulk main tree:$MAIN_LIST"
-poudriere bulk -j "$JAIL" -p main $MAIN_LIST
+if ! poudriere bulk -j "$JAIL" -p main $MAIN_LIST; then
+	# Keep the reason in the trace: poudriere's tail ends at the skip
+	# lines, the cause is in the port's build.log (run #12:
+	# ports-mgmt/pkg failed in 5 s on the 14.x row).
+	dump_bulk_log "$JAIL-main" "ports-mgmt/pkg"
+	die "main bulk failed — see the log tail above"
+fi
 
 # --- seed repo: phase-1 packages for the plugin builds --------------------------
 # Mk/common.mk maps no PLUGIN_DEPENDS to RUN_DEPENDS, so poudriere sees the
@@ -371,13 +401,29 @@ poudriere bulk -j "$JAIL" -p main $MAIN_LIST
 # internal package-repo wiring. (Mk/defaults.mk falls back to PKG= true
 # when pkg is absent in the jail, in which case the dependency check is a
 # silent no-op — the first CI run confirms which path is taken.)
-# poudriere names the package dir <jail>-<arch>/<portsname>/All (older
-# releases: <jail>/<portsname>/All); a cached data dir can hold earlier
-# generations' plugin trees too, so the main-tree match is what matters.
-JAILPKG=$(find "$PD/packages" -maxdepth 1 -type d \( -name "${JAIL}-*" -o -name "$JAIL" \) 2>/dev/null | head -n1)
-[ -n "$JAILPKG" ] || die "no package dir for jail $JAIL under $PD/packages after the main bulk"
-ALLDIR=$(find "$JAILPKG" -maxdepth 3 -type d -name All 2>/dev/null | grep -F "/main/All" | head -n1)
-[ -n "$ALLDIR" ] || die "no main package dir under $JAILPKG after the main bulk"
+# poudriere names the package root after the build name: bulk.sh sets
+# MASTERNAME=${JAILNAME}-${PTNAME}, so the main bulk (ports tree "main")
+# writes to $PD/packages/<jail>-main — run #12's log confirms
+# "Committing packages to repository:
+# /usr/local/poudriere/packages/se-267-main/.real_1797736772 via .latest
+# symlink". The atomic repository commits each generation as .real_<ts>
+# and swaps it in through the .latest symlink; packages live in
+# <root>/.latest/All (pkg repo layout: All/ plus meta/digests/packagesite
+# — pkg.sh reads ${PACKAGES}/All). A non-atomic layout puts them in
+# <root>/All. Resolve .latest to the real directory so the later find
+# and -nt passes see a plain path.
+PKGROOT="$PD/packages/$JAIL-main"
+[ -d "$PKGROOT" ] || die "no package root $PKGROOT after the main bulk"
+ALLDIR=
+for _cand in "$PKGROOT/.latest/All" "$PKGROOT/All"; do
+	_resolved=$(cd "$_cand" 2>/dev/null && pwd -P) || _resolved=
+	if [ -n "$_resolved" ]; then
+		ALLDIR="$_resolved"
+		break
+	fi
+done
+[ -n "$ALLDIR" ] || die "no package dir (.latest/All or All) under $PKGROOT after the main bulk"
+log "main packages at $ALLDIR"
 rm -rf "$SEED"
 mkdir -p "$SEED"
 for _f in "$ALLDIR"/*.tbz "$ALLDIR"/*.pkg; do
@@ -399,9 +445,15 @@ log "jail repo config written (SoftEtherLocal -> file:///usr/local/seed-repo)"
 # --- phase 2+3: plugin packages (§5.2 step 5) ------------------------------------
 # $DEST is already resolved against the trees' on-disk category case.
 log "bulk plugins tree: $DEST -> os-softether (4.x)"
-poudriere bulk -j "$JAIL" -p plugins "$DEST"
+if ! poudriere bulk -j "$JAIL" -p plugins "$DEST"; then
+	dump_bulk_log "$JAIL-plugins" "$DEST"
+	die "plugins bulk failed (os-softether)"
+fi
 log "bulk plugins5 tree: $DEST -> os-softether5 (5.x, patched)"
-poudriere bulk -j "$JAIL" -p plugins5 "$DEST"
+if ! poudriere bulk -j "$JAIL" -p plugins5 "$DEST"; then
+	dump_bulk_log "$JAIL-plugins5" "$DEST"
+	die "plugins5 bulk failed (os-softether5)"
+fi
 
 # --- collect (§5.2 step 6) --------------------------------------------------------
 mkdir -p "$OUT"
