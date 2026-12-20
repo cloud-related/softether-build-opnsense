@@ -29,20 +29,28 @@
 #      target keeps the tree's pinned version (the bump is skipped) —
 #      state.json heads that carry a merge-commit subject are not
 #      versions, and the matrix job passes them through empty;
-#   5. poudriere: a jail for the row's FreeBSD release plus three
-#      null-mounted trees — main (opnsense/ports), plugins (pinned
-#      opnsense/plugins + overlay) and plugins5 (scratch copy carrying
-#      the os-softether5 patch);
+#   5. poudriere: a jail for the row's FreeBSD release plus the main
+#      null-mounted tree (opnsense/ports) — run #14 showed the plugin
+#      trees cannot be poudriere trees at all: poudriere's origin
+#      processing looks variables up with "make -f
+#      ${PORTSDIR}/Mk/bsd.port.mk", and opnsense/plugins carries no
+#      Mk/bsd.port.mk (it is a self-contained pkg-create framework);
 #   6. builds:
 #        bulk main     security/softether security/softether5 devel/cpu_features
 #        seed repo     the phase-1 packages, indexed with "pkg repo" and
-#                      exposed to the jail — the plugin framework declares
-#                      no RUN_DEPENDS (Mk/common.mk has no mapping), so
-#                      poudriere sees a zero-dependency origin and the
-#                      plugin's own "pkg install -yA <dep>" step needs
-#                      this repo to resolve its dependency;
-#        bulk plugins  security/softether -> os-softether  (4.x)
-#        bulk plugins5 security/softether -> os-softether5 (5.x, patched);
+#                      exposed to the jail and to the VM's own pkg — the
+#                      plugin framework declares no RUN_DEPENDS
+#                      (Mk/common.mk has no mapping), so the plugin's own
+#                      "pkg install -yA <dep>" step needs this repo to
+#                      resolve its dependency;
+#        make package  security/softether -> os-softether  (4.x) — the
+#                      framework's own flow (the Mk/plugins.mk package
+#                      target: stage src/, write +MANIFEST, pkg create),
+#                      run in the port directory with base bmake, the way
+#                      opnsense/tools builds plugins (it never mentions
+#                      poudriere);
+#        make package  the plugins5 scratch copy -> os-softether5 (5.x,
+#                      patched), same flow;
 #   7. collect: every package THIS run produced (newer than the run
 #      marker — a cached poudriere data dir can hold prior generations;
 #      the publish job's two-generation retention, §9, is the repo-level
@@ -149,6 +157,13 @@ dump_bulk_log() {
 	else
 		log "no build.log at $_dbl_log — newest build dir $_dbl_new:"
 		ls "$_dbl_root/$_dbl_new/logs/$_dbl_pp" 2>/dev/null | head -n 10 || true
+		log "all log files under the newest build:"
+		find "$_dbl_root/$_dbl_new/logs" -name '*.log' 2>/dev/null | head -n 20 || true
+		for _dbl_any in "$_dbl_root/$_dbl_new/logs"/*/*.log "$_dbl_root/$_dbl_new/logs"/*/*/*.log; do
+			[ -f "$_dbl_any" ] || continue
+			log "tail of $_dbl_any:"
+			tail -n 12 "$_dbl_any" 2>/dev/null || true
+		done
 	fi
 	return 0
 }
@@ -270,6 +285,18 @@ ensure_tree "$MAIN" https://github.com/opnsense/ports "$TAG"
 ensure_tree "$TOOLSDIR" https://github.com/opnsense/tools "$TAG"
 ensure_tree "$PLUGINS" https://github.com/opnsense/plugins "$TAG"
 
+# The plugins framework's Mk/common.mk and Mk/git.mk are shims that
+# conditionally include ${PLUGINSDIR}/../core/Mk/*.mk — run #14's
+# discovery: the tree expects an opnsense/core checkout as a sibling
+# directory ($PLUGINS5 shares the same parent, so one clone serves
+# both). Shallow-clone at the row's tag; non-fatal if the tag is
+# missing (the includes are conditional — a false die would waste the
+# whole run).
+CORE_SIBLING="$PLUGINS/../core"
+rm -rf "$CORE_SIBLING"
+git clone --depth 1 --branch "$TAG" https://github.com/opnsense/core "$CORE_SIBLING" || \
+	log "opnsense/core @ $TAG clone failed — continuing (shims include it conditionally)"
+
 # build.conf cross-check: MAJOR match only. The series pin (OS?= at
 # 26.1.11) and the row's jail base may differ in the minor when the
 # mirror pruned the pin — pick_release() substitutes an ABI-compatible
@@ -277,7 +304,7 @@ ensure_tree "$PLUGINS" https://github.com/opnsense/plugins "$TAG"
 # conflated — §2).
 BUILD_CONF="$TOOLSDIR/config/$SERIES/build.conf"
 [ -f "$BUILD_CONF" ] || die "no $BUILD_CONF — does opnsense/tools carry config/$SERIES at $TAG?"
-OS_PIN=$(awk -F= '/^OS[ \t]*\??=/{gsub(/[ \t"]/,"",$2); print $2; exit}' "$BUILD_CONF" | sed -e 's/-RELEASE$//')
+OS_PIN=$(awk -F= '/^OS[ \t]*\??=/{gsub(/[ \t"]/"","",$2); print $2; exit}' "$BUILD_CONF" | sed -e 's/-RELEASE$//')
 [ -n "$OS_PIN" ] || die "no OS?= pin in $BUILD_CONF"
 [ "${OS_PIN%%.*}" = "${RELEASE%%.*}" ] || die "build.conf pins OS $OS_PIN for series $SERIES, but the row asks for FreeBSD $RELEASE — series/release conflated"
 if [ "$OS_PIN" = "$RELEASE" ]; then
@@ -353,8 +380,6 @@ grep -q '^PLUGIN_CONFLICTS= softether$' "$PLUG_MK5" || die "plugin conflicts ins
 log "os-softether5 patch applied (PLUGIN_NAME/PLUGIN_DEPENDS -> softether5, bare PLUGIN_CONFLICTS)"
 
 register_tree main "$MAIN"
-register_tree plugins "$PLUGINS"
-register_tree plugins5 "$PLUGINS5"
 
 # --- version bumps (§4.2 / §5.2 step 2) -----------------------------------------
 export DISTDIR="$PD/distfiles"
@@ -444,16 +469,54 @@ log "jail repo config written (SoftEtherLocal -> file:///usr/local/seed-repo)"
 
 # --- phase 2+3: plugin packages (§5.2 step 5) ------------------------------------
 # $DEST is already resolved against the trees' on-disk category case.
-log "bulk plugins tree: $DEST -> os-softether (4.x)"
-if ! poudriere bulk -j "$JAIL" -p plugins "$DEST"; then
-	dump_bulk_log "$JAIL-plugins" "$DEST"
-	die "plugins bulk failed (os-softether)"
+# Run #14: "poudriere bulk -p plugins" cannot work — poudriere's origin
+# processing looks variables up with "make -f ${PORTSDIR}/Mk/bsd.port.mk"
+# (common.sh _make_origin), and the opnsense/plugins tree carries no
+# Mk/bsd.port.mk: it is a self-contained pkg-create framework — Mk/plugins.mk
+# ships its own install/package/metadata targets and includes no
+# bsd.port.mk, so the bulk died at 9 s with Queued: 0 ("cannot open
+# /usr/ports/Mk/bsd.port.mk"). opnsense/tools never mentions poudriere:
+# OPNsense builds plugins with the framework's own make flow. Build each
+# plugin that way — "make package" in the port directory — on the VM:
+# base bmake plus the VM's pkg. The package target stages src/, writes
+# +MANIFEST/+DESC/plist and runs "pkg create"; its manifest step queries
+# PLUGIN_DEPENDS through pkg, so the dependency (softether / softether5)
+# must be resolvable first — point the VM's pkg at the seed repo and let
+# the framework's own "pkg install -yA <dep>" step pull it in.
+mkdir -p /usr/local/etc/pkg/repos "$OUT"
+cat > /usr/local/etc/pkg/repos/softether-seed.conf <<CONF
+SoftEtherSeed: {
+	url: "file://$SEED",
+	enabled: yes
+}
+CONF
+log "VM repo config written (SoftEtherSeed -> file://$SEED)"
+if ! pkg update -f; then
+	log "pkg update from the seed repo reported a problem — the dependency install may fail"
 fi
-log "bulk plugins5 tree: $DEST -> os-softether5 (5.x, patched)"
-if ! poudriere bulk -j "$JAIL" -p plugins5 "$DEST"; then
-	dump_bulk_log "$JAIL-plugins5" "$DEST"
-	die "plugins5 bulk failed (os-softether5)"
-fi
+
+build_plugin_package() {
+	_bpp_tree=$1
+	_bpp_dest=$2
+	_bpp_name=$3
+	log "building $_bpp_name — make package in $_bpp_tree/$_bpp_dest"
+	if ! make -C "$_bpp_tree/$_bpp_dest" package; then
+		log "make package failed for $_bpp_name — work dir:"
+		ls "$_bpp_tree/$_bpp_dest/work" 2>/dev/null | head -n 10 || true
+		return 1
+	fi
+	_bpp_pkgdir="$_bpp_tree/$_bpp_dest/work/pkg"
+	_bpp_built=$(ls "$_bpp_pkgdir"/*.pkg 2>/dev/null | head -n1)
+	if [ -z "$_bpp_built" ]; then
+		log "no .pkg under $_bpp_pkgdir after make package"
+		return 1
+	fi
+	cp "$_bpp_built" "$OUT/" || return 1
+	log "$_bpp_name built: $(basename "$_bpp_built")"
+	return 0
+}
+build_plugin_package "$PLUGINS" "$DEST" os-softether || die "os-softether build failed"
+build_plugin_package "$PLUGINS5" "$DEST" os-softether5 || die "os-softether5 build failed"
 
 # --- collect (§5.2 step 6) --------------------------------------------------------
 mkdir -p "$OUT"
