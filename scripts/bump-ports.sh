@@ -67,12 +67,12 @@ TARGET=$(printf '%s' "$TARGET" | sed -e 's/^v//' -e 's/-rtm$//')
 [ -n "$TARGET" ] || die "empty target version"
 
 # --- read the pinned version ---------------------------------------------------
-KEY=DISTVERSION
-DISTVER=$(sed -n 's/^DISTVERSION=[[:space:]]*//p' "$MAKEFILE" | head -n1)
-if [ -z "$DISTVER" ]; then
-	KEY=PORTVERSION
-	DISTVER=$(sed -n 's/^PORTVERSION=[[:space:]]*//p' "$MAKEFILE" | head -n1)
-fi
+# Tolerant of "KEY=<value>", "KEY=\t<value>" and "KEY = value" styles.
+DISTVER=""
+for KEY in DISTVERSION PORTVERSION; do
+	DISTVER=$(sed -n "s/^${KEY}[[:space:]]*=[[:space:]]*//p" "$MAKEFILE" | head -n1)
+	[ -n "$DISTVER" ] && break
+done
 [ -n "$DISTVER" ] || die "no DISTVERSION/PORTVERSION in $MAKEFILE"
 
 printf 'bump-ports: %s/%s current=%s target=%s\n' "$TRAIN" "$PORT_SUBDIR" "$DISTVER" "$TARGET"
@@ -84,15 +84,20 @@ if [ "$(printf '%s\n%s\n' "$DISTVER" "$TARGET" | sort -V | tail -n1)" != "$TARGE
 fi
 
 # --- rewrite the version line ---------------------------------------------------
-# "\t" inside the awk program keeps the Makefile's tab convention.
+# Emits the opnsense convention "KEY=<TAB>value" — the old form printed
+# key TAB value with no "=" and bmake rejected the line ("Invalid line").
 tmp="$MAKEFILE.tmp.$$"
 awk -v key="$KEY" -v ver="$TARGET" '
 	{
 		eq = index($0, "=")
-		if (!done && eq > 1 && substr($0, 1, eq - 1) == key) {
-			print key "\t" ver
-			done = 1
-			next
+		if (!done && eq > 1) {
+			prefix = substr($0, 1, eq - 1)
+			sub(/[[:space:]]+$/, "", prefix)
+			if (prefix == key) {
+				print key "=\t" ver
+				done = 1
+				next
+			}
 		}
 		print
 	}
@@ -119,7 +124,7 @@ if grep -q '^PORTEPOCH=' "$MAKEFILE"; then
 	printf 'bump-ports: note: %s carries PORTEPOCH — review whether the epoch still fits the new version\n' "$TRAIN"
 fi
 if [ "$TRAIN" = softether5 ]; then
-	printf 'bump-ports: note: GH_TUPLE submodule pins unchanged (refresh via "make x-maintainer-tuples" if needed)\n'
+	printf 'bump-ports: note: GH_TUPLE submodule pins unchanged (refresh via "make x-maintainer-tuples" if needed)\n' "$TRAIN"
 fi
 
 # --- fetch + checksum -----------------------------------------------------------
