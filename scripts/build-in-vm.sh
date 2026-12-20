@@ -39,8 +39,8 @@
 #                      exposed to the jail — the plugin framework declares
 #                      no RUN_DEPENDS (Mk/common.mk has no mapping), so
 #                      poudriere sees a zero-dependency origin and the
-#                      plugin's own "package" target resolves its
-#                      dependency through pkg;
+#                      plugin's own "pkg install -yA <dep>" step needs
+#                      this repo to resolve its dependency;
 #        bulk plugins  security/softether -> os-softether  (4.x)
 #        bulk plugins5 security/softether -> os-softether5 (5.x, patched);
 #   7. collect: every package THIS run produced (newer than the run
@@ -222,7 +222,7 @@ pick_release() {
 	log "FreeBSD $_pk_w is pruned from the release mirror — probing same-major minors"
 	_pk_best=
 	_pk_i=0
-	while [ "$_pk_i" -le 20 ]; then
+	while [ "$_pk_i" -le 20 ]; do
 		if release_available "${_pk_major}.${_pk_i}-RELEASE"; then
 			_pk_best="${_pk_major}.${_pk_i}"
 		fi
@@ -236,7 +236,7 @@ pick_release() {
 # --- poudriere configuration (§5.2 step 3) --------------------------------------
 mkdir -p /usr/local/etc "$PD/distfiles" "$PD/ports" "$PD/jails"
 # BASEFS anchors poudriere's jail roots: jail.sh computes JAILMNT as
-# ${BASEFS}/jails/<name} and dies ("Please provide a BASEFS variable in
+# ${BASEFS}/jails/<name> and dies ("Please provide a BASEFS variable in
 # your poudriere.conf") without it — run #7. Pointing it at $PD puts the
 # jail root exactly on $JAILROOT above.
 cat > /usr/local/etc/poudriere.conf <<CONF
