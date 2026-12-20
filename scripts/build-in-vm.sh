@@ -10,8 +10,11 @@
 #   2. trees: opnsense/tools, opnsense/ports and opnsense/plugins cloned
 #      (shallow) at the series' shared point-release tag; the tools
 #      checkout supplies config/<series>/build.conf, whose OS?= pin is
-#      cross-checked against the row's FreeBSD release — the series/
-#      release pairing (26.1/14.3, 26.7/15.1) is never conflated (§2);
+#      cross-checked against the row's FreeBSD release on the MAJOR
+#      only — download.freebsd.org prunes old releases (run #9: the
+#      14.3 MANIFEST 404s), so pick_release() jails on the highest
+#      hosted minor of the same major; the series/release pairing
+#      (26.1↔14, 26.7↔15) is never conflated (§2);
 #   3. plugin overlay: mimugmail/plugins is cloned into its own tree and
 #      its security/softether copied onto the pinned plugins tree (§4.1
 #      provenance) — a copy, not a fetch: a fetch carries the object-hash
@@ -169,6 +172,43 @@ register_tree() {
 	poudriere ports -c -p "$_rt_n" -m null -M "$_rt_p"
 }
 
+# release_available <release> — true when the release mirror still hosts
+# <release>-RELEASE/MANIFEST for this architecture. Mirrors prune old
+# branches: as of 2026-12 download.freebsd.org keeps only 14.4, 14.5,
+# 15.0, 15.1, 15.2 — a pinned older release 404s (run #9).
+release_available() {
+	fetch -q -o /dev/null \
+		"https://download.freebsd.org/ftp/releases/$ARCH/$1/MANIFEST" \
+		>/dev/null 2>&1
+}
+
+# pick_release <wanted> — echo the FreeBSD release to jail on. Used as-is
+# when hosted; when the mirror pruned it, the highest hosted minor of the
+# SAME major is substituted instead — stable/14 userland keeps binary
+# compatibility across minors and the pkg ABI is major-only
+# (FreeBSD:14:amd64), so the jail base is ABI-safe. Bounded minor probe,
+# no sort -V (not in base).
+pick_release() {
+	_pk_w=$1
+	_pk_major=${_pk_w%%.*}
+	if release_available "$_pk_w"; then
+		printf '%s' "$_pk_w"
+		return 0
+	fi
+	log "FreeBSD $_pk_w is pruned from the release mirror — probing same-major minors"
+	_pk_best=
+	_pk_i=0
+	while [ "$_pk_i" -le 20 ]; do
+		if release_available "${_pk_major}.${_pk_i}-RELEASE"; then
+			_pk_best="${_pk_major}.${_pk_i}"
+		fi
+		_pk_i=$((_pk_i + 1))
+	done
+	[ -n "$_pk_best" ] || die "no hosted FreeBSD release in major $_pk_major (wanted $_pk_w)"
+	log "jailing on FreeBSD $_pk_best in place of the pruned $_pk_w (same major, ABI-compatible)"
+	printf '%s' "$_pk_best"
+}
+
 # --- poudriere configuration (§5.2 step 3) --------------------------------------
 mkdir -p /usr/local/etc "$PD/distfiles" "$PD/ports" "$PD/jails"
 # BASEFS anchors poudriere's jail roots: jail.sh computes JAILMNT as
@@ -185,18 +225,19 @@ CONF
 log "poudriere.conf written (BASEFS=$PD, NO_ZFS, DISTFILES_CACHE=$PD/distfiles)"
 
 # --- jail (§5.2 step 3) ----------------------------------------------------------
+JAIL_REL=$(pick_release "$RELEASE")
 if poudriere jail -l 2>/dev/null | awk 'NR>1 {print $1}' | grep -qx "$JAIL"; then
 	JAIL_VER=$(poudriere jail -l | awk -v j="$JAIL" '$1==j {print $2; exit}')
-	if [ "${JAIL_VER#"$RELEASE"-RELEASE}" != "$JAIL_VER" ]; then
-		log "jail $JAIL at $JAIL_VER — matches FreeBSD $RELEASE"
+	if [ "${JAIL_VER#"$JAIL_REL"-RELEASE}" != "$JAIL_VER" ]; then
+		log "jail $JAIL at $JAIL_VER — matches FreeBSD $JAIL_REL"
 	else
-		log "jail $JAIL at '${JAIL_VER:-none}', row wants ${RELEASE}-RELEASE — recreating"
+		log "jail $JAIL at '${JAIL_VER:-none}', wants ${JAIL_REL}-RELEASE — recreating"
 		poudriere jail -d -j "$JAIL"
-		poudriere jail -c -j "$JAIL" -v "${RELEASE}-RELEASE" -a "$ARCH"
+		poudriere jail -c -j "$JAIL" -v "${JAIL_REL}-RELEASE" -a "$ARCH"
 	fi
 else
-	log "creating jail $JAIL (FreeBSD ${RELEASE}-RELEASE, $ARCH)"
-	poudriere jail -c -j "$JAIL" -v "${RELEASE}-RELEASE" -a "$ARCH"
+	log "creating jail $JAIL (FreeBSD ${JAIL_REL}-RELEASE, $ARCH)"
+	poudriere jail -c -j "$JAIL" -v "${JAIL_REL}-RELEASE" -a "$ARCH"
 fi
 [ -d "$JAILROOT" ] || die "jail root $JAILROOT missing after jail setup"
 
@@ -205,14 +246,21 @@ ensure_tree "$MAIN" https://github.com/opnsense/ports "$TAG"
 ensure_tree "$TOOLSDIR" https://github.com/opnsense/tools "$TAG"
 ensure_tree "$PLUGINS" https://github.com/opnsense/plugins "$TAG"
 
-# build.conf cross-check: the series' pinned OS release must equal the row's
-# (the 26.1/14.3 and 26.7/15.1 pairings are never conflated — §2).
+# build.conf cross-check: MAJOR match only. The series pin (OS?= at
+# 26.1.11) and the row's jail base may differ in the minor when the
+# mirror pruned the pin — pick_release() substitutes an ABI-compatible
+# same-major base; the MAJORS must still pair (26.1↔14, 26.7↔15, never
+# conflated — §2).
 BUILD_CONF="$TOOLSDIR/config/$SERIES/build.conf"
 [ -f "$BUILD_CONF" ] || die "no $BUILD_CONF — does opnsense/tools carry config/$SERIES at $TAG?"
 OS_PIN=$(awk -F= '/^OS[ \t]*\??=/{gsub(/[ \t"]/,"",$2); print $2; exit}' "$BUILD_CONF" | sed -e 's/-RELEASE$//')
 [ -n "$OS_PIN" ] || die "no OS?= pin in $BUILD_CONF"
-[ "$OS_PIN" = "$RELEASE" ] || die "build.conf pins OS $OS_PIN for series $SERIES, but the row asks for FreeBSD $RELEASE — series/release conflated"
-log "build.conf check: series $SERIES pairs with FreeBSD $RELEASE"
+[ "${OS_PIN%%.*}" = "${RELEASE%%.*}" ] || die "build.conf pins OS $OS_PIN for series $SERIES, but the row asks for FreeBSD $RELEASE — series/release conflated"
+if [ "$OS_PIN" = "$RELEASE" ]; then
+	log "build.conf check: series $SERIES pairs with FreeBSD $RELEASE"
+else
+	log "build.conf check: series $SERIES pins OS $OS_PIN, row asks $RELEASE — same major, minor differs (mirror-pruned pin substituted; jail uses $JAIL_REL)"
+fi
 
 # --- plugin overlay (§4.1 / §5.2 step 1) ----------------------------------------
 log "overlaying security/softether from mimugmail/plugins (preserved source)"
@@ -364,4 +412,4 @@ for _f in "$ALLDIR"/*.tbz "$ALLDIR"/*.pkg; do
 done
 log "pkg-out contents:"
 ls -l "$OUT" || true
-log "done — series $SERIES ($TAG, FreeBSD $RELEASE, $ABI)"
+log "done — series $SERIES ($TAG, jail FreeBSD $JAIL_REL, row $RELEASE, $ABI)"
