@@ -153,7 +153,12 @@ dump_bulk_log() {
 	_dbl_log="$_dbl_root/$_dbl_new/logs/$_dbl_pp/build.log"
 	if [ -f "$_dbl_log" ]; then
 		log "tail of $_dbl_log (newest build $_dbl_new):"
-		tail -n 12 "$_dbl_log" 2>/dev/null || true
+		tail -n 60 "$_dbl_log" 2>/dev/null || true
+		# run #20: the cause (fetch size mismatch, then the distcache 404)
+		# sat above a short tail — pull the markers verbatim no matter where
+		# they fall so the next run's trace carries the reason.
+		log "fetch/checksum markers in $_dbl_log:"
+		grep -n -E 'size mismatch|Not Found|SHA256 Checksum|Refetch|Error code|Couldn.t fetch' "$_dbl_log" 2>/dev/null | head -n 30 || true
 	else
 		log "no build.log at $_dbl_log — newest build dir $_dbl_new:"
 		ls "$_dbl_root/$_dbl_new/logs/$_dbl_pp" 2>/dev/null | head -n 10 || true
@@ -418,6 +423,10 @@ done
 # from its PATCH_SITES into DISTDIR before the bulk; the fetch checks DISTDIR
 # first, so a seeded file skips the network entirely. Ports without PATCHFILES
 # are a no-op; a failed seed only warns (the bulk may still fetch it).
+# (run #20 refinement: the seed warms DISTDIR but cannot on its own fix the
+# 26.1 row — github's commit-patch rendering drifted from the tree's
+# distinfo, so seeded files fail the SIZE check and the refetch dies on
+# distcache's 404; makesum_port below realigns distinfo to the served bytes.)
 PF_DIAG=/tmp/pf-diag.log
 pf_diag() {
 	printf '%s\n' "$*" >> "$PF_DIAG" 2>/dev/null || true
@@ -543,6 +552,46 @@ for _pf_o in $MAIN_LIST; do
 	prefetch_patchfiles "$MAIN/$_pf_o"
 done
 pf_diag "prefetch: DISTDIR=$DISTDIR holds $(ls "$DISTDIR" 2>/dev/null | grep -c '\.patch$' | tr -d ' ') patch file(s): $(ls "$DISTDIR" 2>/dev/null | grep '\.patch$' | tr '\n' ' ')"
+# --- distinfo realignment (run #20, 26.1 row) ------------------------------------
+# github.com's commit-patch endpoint now serves byte streams that differ from
+# what the tree's distinfo recorded. Verified from fw01 against
+# ports-mgmt/pkg at 26.1.11: the five PATCHFILES came back +2..+12 bytes over
+# distinfo's SIZE (2831 vs 2827, 944 vs 942, 10534 vs 10522, 1576 vs 1574,
+# 5787 vs 5783), and no simple transform recovers the recorded SHA256
+# (truncate-to-SIZE, strip-trailing-whitespace, CRLF-strip, drop-final-newline
+# all miss). do-fetch's -S ${CKSIZE} fails on the size, falls through to
+# MASTER_SITE_BACKUP (distcache — 404 for these patches), and the bulk dies in
+# the fetch phase within seconds (run #20's 26.1 row). `make makesum`
+# re-fetches every distfile and rewrites distinfo against what the sites
+# actually serve; the tarball hash is stable (the codeload tag is pinned), so
+# only drifted PATCHFILES entries change. Verified on fw01: makesum rc=0, then
+# `make checksum` passes for all six files. Runs after the prefetch (seeded
+# files are hashed, not re-fetched); a failed makesum only warns — the bulk
+# may still succeed from a warmed DISTDIR. Scope: the bulk's own build set
+# (pkg + MAIN_LIST); the plugin framework carries no bsd.port.mk, so plugin
+# ports have no makesum target and are left to their own flow.
+makesum_port() {
+	_ms_mk="$1/Makefile"
+	[ -f "$_ms_mk" ] || return 0
+	_ms_has=$(_pf_value "$_ms_mk" PATCHFILES)
+	[ -n "$_ms_has" ] || return 0
+	pf_diag "makesum: realigning distinfo for $1"
+	if (cd "$1" && PORTSDIR="$MAIN" DISTDIR="$DISTDIR" make -m "$MAIN/Mk" -m /usr/share/mk makesum) >> /tmp/makesum.log 2>&1; then
+		pf_diag "makesum: $1 ok"
+	else
+		_ms_rc=$?
+		pf_diag "makesum: $1 FAILED (rc=$_ms_rc) — see /tmp/makesum.log; the bulk may still fail on checksum"
+	fi
+	return 0
+}
+if [ -d "$MAIN/$_pf_pkg_rel" ]; then
+	makesum_port "$MAIN/$_pf_pkg_rel"
+else
+	makesum_port "$MAIN/ports-mgmt/pkg"
+fi
+for _ms_o in $MAIN_LIST; do
+	makesum_port "$MAIN/$_ms_o"
+done
 log "bulk main tree:$MAIN_LIST"
 if ! poudriere bulk -j "$JAIL" -p main $MAIN_LIST; then
 	# Keep the reason in the trace: poudriere's tail ends at the skip
