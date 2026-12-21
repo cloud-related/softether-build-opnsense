@@ -204,7 +204,7 @@ jobs:
               "${{ matrix.freebsd_release }}" \
               "${{ matrix.se4_target }}" \
               "${{ matrix.se4_date }}" \
-              "${{ matrix.se5_target }}" > /tmp/build-trace.log 2>&1
+              "${{ matrix.se5_target }}" < /dev/null > /tmp/build-trace.log 2>&1
             rc=$?
             set -e
             echo "::error::vm-trace-3: script exited rc=$rc"
@@ -216,6 +216,17 @@ jobs:
               fi
               exit "$rc"
             fi
+            # vm-trace-4: the run block ends here — anything after this is
+            # the action's own post-run machinery (run #16: 26.7's script
+            # exited rc=0 and the job still died ~30 s later with
+            # "ssh exited with code 2" from the action's execSSH path — if
+            # that repeats, the death is post-block, not in this block).
+            if [ -d pkg-out ]; then
+              echo "::error::vm-trace-4: block clean — pkg-out: $(ls pkg-out | wc -l | tr -d ' ') files, $(du -sh pkg-out | cut -f1)"
+            else
+              echo "::error::vm-trace-4: block clean — pkg-out MISSING"
+            fi
+            echo "::error::vm-trace-4b: disk $(df -h / | tail -n 1 | tr -s ' ' | sed 's/%/%25/g')"
 
       - name: Upload package tree (§5.3)
         uses: actions/upload-artifact@v4
@@ -276,7 +287,7 @@ jobs:
             [ -n "$abi" ] || continue
             mkdir -p "$abi/latest"
             found=0
-            for f in ../assembled/pkg-out-*-"$abi"/*.pkg; do
+            for f in ../assembled/pkg-out-*"$abi"/*.pkg; do
               [ -f "$f" ] && { cp "$f" "$abi/latest/"; found=1; }
             done
             [ "$found" = 1 ] || echo "publish: warning: no packages for $abi"

@@ -409,6 +409,59 @@ for _o in security/softether security/softether5 devel/cpu_features; do
 	fi
 done
 [ -n "$MAIN_LIST" ] || die "none of the SoftEther origins exist in the ports tree"
+# --- distfile pre-seed (run #16, 26.1 row) ---------------------------------------
+# opnsense/ports pins ports-mgmt/pkg's patches as PATCHFILES whose
+# PATCH_SITES point at github.com/opnsense/pkg/commit/ — distcache does not
+# mirror those, and run #16's 26.1 bulk died on
+#   fetch: http://distcache.FreeBSD.org/ports-distfiles/<hash>.patch: Not Found
+# without falling through to the patch site. Fetch every PATCHFILE straight
+# from its PATCH_SITES into DISTDIR before the bulk; the fetch checks DISTDIR
+# first, so a seeded file skips the network entirely. Ports without PATCHFILES
+# are a no-op; a failed seed only warns (the bulk may still fetch it).
+prefetch_patchfiles() {
+	_pf_mk="$1/Makefile"
+	[ -f "$_pf_mk" ] || return 0
+	_pf_pn=$(sed -n 's/^PORTNAME=[[:space:]]*\(.*\)$/\1/p' "$_pf_mk" | head -n 1)
+	_pf_sites=$(awk '
+		/^PATCH_SITES[ \t]*[?+]?=[ \t]*/ { f = 1; sub(/^[^=]*[ \t]*[?+]?=[ \t]*/, "") }
+		f { gsub(/\\$/, ""); print }
+	' "$_pf_mk")
+	_pf_files=$(awk '
+		/^PATCHFILES[ \t]*[?+]?=[ \t]*/ { f = 1; sub(/^[^=]*[ \t]*[?+]?=[ \t]*/, "") }
+		f { gsub(/\\$/, ""); print }
+	' "$_pf_mk")
+	[ -n "$_pf_files" ] || return 0
+	for _pf_f in $_pf_files; do
+		_pf_b=${_pf_f%%:*}
+		[ -n "$_pf_b" ] || continue
+		if [ -s "$DISTDIR/$_pf_b" ]; then
+			log "patch $_pf_b already in DISTDIR — skip"
+			continue
+		fi
+		_pf_ok=0
+		for _pf_t in 1 2 3; do
+			for _pf_s in $_pf_sites; do
+				_pf_u=$(printf '%s' "$_pf_s" | sed "s|\${PORTNAME}|${_pf_pn}|g")
+				mkdir -p "$DISTDIR"
+				if fetch -q -o "$DISTDIR/$_pf_b" "${_pf_u}${_pf_b}"; then
+					_pf_ok=1
+					break
+				fi
+			done
+			[ "$_pf_ok" = 1 ] && break
+		done
+		if [ "$_pf_ok" = 1 ]; then
+			log "patch seeded into DISTDIR: $_pf_b"
+		else
+			log "WARNING: could not seed patch $_pf_b — the bulk fetch may fail on it"
+		fi
+	done
+	return 0
+}
+prefetch_patchfiles "$MAIN/ports-mgmt/pkg"
+for _pf_o in $MAIN_LIST; do
+	prefetch_patchfiles "$MAIN/$_pf_o"
+done
 log "bulk main tree:$MAIN_LIST"
 if ! poudriere bulk -j "$JAIL" -p main $MAIN_LIST; then
 	# Keep the reason in the trace: poudriere's tail ends at the skip
