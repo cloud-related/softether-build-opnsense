@@ -304,7 +304,7 @@ git clone --depth 1 --branch "$TAG" https://github.com/opnsense/core "$CORE_SIBL
 # conflated — §2).
 BUILD_CONF="$TOOLSDIR/config/$SERIES/build.conf"
 [ -f "$BUILD_CONF" ] || die "no $BUILD_CONF — does opnsense/tools carry config/$SERIES at $TAG?"
-OS_PIN=$(awk -F= '/^OS[ \t]*\??=/{gsub(/[ \t"]/,"",$2); print $2; exit}' "$BUILD_CONF" | sed -e 's/-RELEASE$//')
+OS_PIN=$(awk -F= '/^OS[ \t]*\??=/{gsub(/[ 	"]/,"",$2); print $2; exit}' "$BUILD_CONF" | sed -e 's/-RELEASE$//')
 [ -n "$OS_PIN" ] || die "no OS?= pin in $BUILD_CONF"
 [ "${OS_PIN%%.*}" = "${RELEASE%%.*}" ] || die "build.conf pins OS $OS_PIN for series $SERIES, but the row asks for FreeBSD $RELEASE — series/release conflated"
 if [ "$OS_PIN" = "$RELEASE" ]; then
@@ -418,24 +418,59 @@ done
 # from its PATCH_SITES into DISTDIR before the bulk; the fetch checks DISTDIR
 # first, so a seeded file skips the network entirely. Ports without PATCHFILES
 # are a no-op; a failed seed only warns (the bulk may still fetch it).
+PF_DIAG=/tmp/pf-diag.log
+pf_diag() {
+	printf '%s\n' "$*" >> "$PF_DIAG" 2>/dev/null || true
+	log "$*"
+}
+
+# _pf_value <makefile> <var> — echo a make variable's value, joining
+# backslash continuations and stopping at the first line that does not end
+# in a backslash. (run #17: the old parser's f flag was never reset, so
+# every line after the first PATCHFILES match joined the list — junk
+# tokens that burned fetch attempts and drowned the signal.)
+_pf_value() {
+	awk -v _pv="$2" '
+		$0 ~ ("^" _pv "[[:space:]]*[?+]?=[[:space:]]*") {
+			sub(/^[^=]*=[[:space:]]*/, "")
+			buf = $0
+			if (buf ~ /[[:space:]]*\\[[:space:]]*$/) {
+				sub(/[[:space:]]*\\[[:space:]]*$/, "", buf)
+				cap = 1
+			} else {
+				print buf
+				cap = 0
+			}
+			next
+		}
+		cap {
+			if ($0 ~ /[[:space:]]*\\[[:space:]]*$/) {
+				sub(/[[:space:]]*\\[[:space:]]*$/, "", $0)
+				buf = buf " " $0
+			} else {
+				buf = buf " " $0
+				print buf
+				cap = 0
+			}
+		}
+	' "$1"
+}
+
 prefetch_patchfiles() {
 	_pf_mk="$1/Makefile"
 	[ -f "$_pf_mk" ] || return 0
-	_pf_pn=$(sed -n 's/^PORTNAME=[[:space:]]*\(.*\)$/\1/p' "$_pf_mk" | head -n 1)
-	_pf_sites=$(awk '
-		/^PATCH_SITES[ \t]*[?+]?=[ \t]*/ { f = 1; sub(/^[^=]*[ \t]*[?+]?=[ \t]*/, "") }
-		f { gsub(/\\$/, ""); print }
-	' "$_pf_mk")
-	_pf_files=$(awk '
-		/^PATCHFILES[ \t]*[?+]?=[ \t]*/ { f = 1; sub(/^[^=]*[ \t]*[?+]?=[ \t]*/, "") }
-		f { gsub(/\\$/, ""); print }
-	' "$_pf_mk")
+	_pf_pn=$(sed -n 's/^PORTNAME[[:space:]]*[?+]?=[[:space:]]*\(.*\)$/\1/p' "$_pf_mk" | head -n 1)
+	_pf_sites=$(_pf_value "$_pf_mk" PATCH_SITES)
+	_pf_files=$(_pf_value "$_pf_mk" PATCHFILES)
 	[ -n "$_pf_files" ] || return 0
+	pf_diag "prefetch: $1 PORTNAME='$_pf_pn'"
+	pf_diag "prefetch: sites=[$_pf_sites]"
+	pf_diag "prefetch: files=[$_pf_files]"
 	for _pf_f in $_pf_files; do
 		_pf_b=${_pf_f%%:*}
 		[ -n "$_pf_b" ] || continue
 		if [ -s "$DISTDIR/$_pf_b" ]; then
-			log "patch $_pf_b already in DISTDIR — skip"
+			pf_diag "prefetch: $_pf_b already in DISTDIR — skip"
 			continue
 		fi
 		_pf_ok=0
@@ -445,23 +480,29 @@ prefetch_patchfiles() {
 				mkdir -p "$DISTDIR"
 				if fetch -q -o "$DISTDIR/$_pf_b" "${_pf_u}${_pf_b}"; then
 					_pf_ok=1
+					pf_diag "prefetch: $_pf_b seeded from ${_pf_u}${_pf_b} (attempt $_pf_t)"
 					break
 				fi
 			done
 			[ "$_pf_ok" = 1 ] && break
 		done
-		if [ "$_pf_ok" = 1 ]; then
-			log "patch seeded into DISTDIR: $_pf_b"
-		else
-			log "WARNING: could not seed patch $_pf_b — the bulk fetch may fail on it"
-		fi
+		[ "$_pf_ok" = 1 ] || pf_diag "prefetch: $_pf_b FAILED — all sites and attempts exhausted"
 	done
 	return 0
 }
-prefetch_patchfiles "$MAIN/ports-mgmt/pkg"
+rm -f "$PF_DIAG"
+# pkg's origin goes through origin_case (category case can differ between
+# tree generations); the lowercase origin is the fallback.
+_pf_pkg_rel=$(origin_case "$MAIN" "ports-mgmt/pkg")
+if [ -d "$MAIN/$_pf_pkg_rel" ]; then
+	prefetch_patchfiles "$MAIN/$_pf_pkg_rel"
+else
+	prefetch_patchfiles "$MAIN/ports-mgmt/pkg"
+fi
 for _pf_o in $MAIN_LIST; do
 	prefetch_patchfiles "$MAIN/$_pf_o"
 done
+pf_diag "prefetch: DISTDIR=$DISTDIR holds $(ls "$DISTDIR" 2>/dev/null | grep -c '\.patch$' | tr -d ' ') patch file(s): $(ls "$DISTDIR" 2>/dev/null | grep '\.patch$' | tr '\n' ' ')"
 log "bulk main tree:$MAIN_LIST"
 if ! poudriere bulk -j "$JAIL" -p main $MAIN_LIST; then
 	# Keep the reason in the trace: poudriere's tail ends at the skip

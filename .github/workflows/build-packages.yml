@@ -113,7 +113,12 @@ jobs:
 
           include=$(jq -c --arg se4 "$se4" --arg se4d "$se4d" --arg se5 "$se5" '
             [.[] | {
-              version, tag, abi, freebsd_release,
+              version, tag, abi,
+              # run #17: upload-artifact@v4 rejects "pkg-out-26.7-FreeBSD:15:amd64"
+              # ("The artifact name is not valid ... Contains the following
+              # character: Colon :") — artifact names carry the dash form.
+              abi_safe: (.abi | gsub(":"; "-")),
+              freebsd_release,
               se4_target: $se4, se4_date: $se4d, se5_target: $se5
             }]' <<<"$rows")
 
@@ -207,6 +212,13 @@ jobs:
               "${{ matrix.se5_target }}" < /dev/null > /tmp/build-trace.log 2>&1
             rc=$?
             set -e
+            # run #17 follow-up: the prefetch diagnostics live in their own
+            # file (the script's stdout goes to the trace, and the job log
+            # needs admin rights the PAT lacks) — surface them as one
+            # annotation so the next run is self-diagnosing.
+            if [ -f /tmp/pf-diag.log ]; then
+              echo "::error::pf-diag:: $(sed 's/%/%25/g' /tmp/pf-diag.log | tr '\n' '|')"
+            fi
             echo "::error::vm-trace-3: script exited rc=$rc"
             if [ "$rc" -ne 0 ]; then
               if [ -f /tmp/build-trace.log ]; then
@@ -231,7 +243,9 @@ jobs:
       - name: Upload package tree (§5.3)
         uses: actions/upload-artifact@v4
         with:
-          name: pkg-out-${{ matrix.version }}-${{ matrix.abi }}
+          # abi_safe: ":" is banned in artifact names (run #17 died here on
+          # the 26.7 row after a clean build — pkg-out/ held 45 files, 98M).
+          name: pkg-out-${{ matrix.version }}-${{ matrix.abi_safe }}
           path: pkg-out/
           retention-days: 1
           if-no-files-found: error
@@ -286,8 +300,14 @@ jobs:
           while IFS= read -r abi; do
             [ -n "$abi" ] || continue
             mkdir -p "$abi/latest"
+            # The artifact name carries the dash form of the ABI (run #17:
+            # colons are banned in artifact names), so the assembled dir
+            # under assembled/ is named with dashes — match on that. The
+            # gh-pages dir keeps the raw ABI: the published layout mirrors
+            # pkg's own ABI format.
+            abi_art=$(printf '%s' "$abi" | tr ':' '-')
             found=0
-            for f in ../assembled/pkg-out-*"$abi"/*.pkg; do
+            for f in ../assembled/pkg-out-*-"$abi_art"/*.pkg; do
               [ -f "$f" ] && { cp "$f" "$abi/latest/"; found=1; }
             done
             [ "$found" = 1 ] || echo "publish: warning: no packages for $abi"
