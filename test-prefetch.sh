@@ -10,11 +10,20 @@ SCRIPT="$BASE/build-in-vm.sh"
 [ -f "$SCRIPT" ] || { echo "missing $SCRIPT" >&2; exit 1; }
 
 # Pull the functions out of the uploaded script so we test the real code,
-# not a copy. Function bodies end with a column-0 '}'.
+# not a copy. Multi-line bodies end with a column-0 '}' — but die() and
+# log() are single-line definitions, so a start line that already ends
+# with '}' is taken as-is (run 1: the old extractor swallowed everything
+# after log() up to the next column-0 '}', sourcing a die call before
+# die existed — exit 127).
 rm -f "$BASE/fns.sh"
 for _fn in pf_diag log die _pf_value _pf_expand prefetch_patchfiles; do
 	awk -v fn="$_fn" '
-		index($0, fn "() {") == 1 { inf = 1 }
+		index($0, fn "() {") == 1 {
+			if ($0 ~ /\}[[:space:]]*$/) { print; next }
+			inf = 1
+			print
+			next
+		}
 		inf { print }
 		inf && /^}/ { inf = 0 }
 	' "$SCRIPT" >> "$BASE/fns.sh"
