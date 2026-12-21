@@ -304,7 +304,7 @@ git clone --depth 1 --branch "$TAG" https://github.com/opnsense/core "$CORE_SIBL
 # conflated — §2).
 BUILD_CONF="$TOOLSDIR/config/$SERIES/build.conf"
 [ -f "$BUILD_CONF" ] || die "no $BUILD_CONF — does opnsense/tools carry config/$SERIES at $TAG?"
-OS_PIN=$(awk -F= '/^OS[ \t]*\??=/{gsub(/[ 	"]/,"",$2); print $2; exit}' "$BUILD_CONF" | sed -e 's/-RELEASE$//')
+OS_PIN=$(awk -F= '/^OS[ \t]*\??=/{gsub(/[ \t"]/,$2); print $2; exit}' "$BUILD_CONF" | sed -e 's/-RELEASE$//')
 [ -n "$OS_PIN" ] || die "no OS?= pin in $BUILD_CONF"
 [ "${OS_PIN%%.*}" = "${RELEASE%%.*}" ] || die "build.conf pins OS $OS_PIN for series $SERIES, but the row asks for FreeBSD $RELEASE — series/release conflated"
 if [ "$OS_PIN" = "$RELEASE" ]; then
@@ -456,18 +456,58 @@ _pf_value() {
 	' "$1"
 }
 
+# _pf_expand <string> — expand the make-variable references that realistically
+# appear in PATCH_SITES / PATCHFILES against the _pf_* values that
+# prefetch_patchfiles collects from the port Makefile. An unhandled ${VAR}
+# expands to empty, as make does for an undefined variable. (run #18: the
+# prefetch built every patch URL with a blank or literal ${PORTNAME} /
+# ${GH_PROJECT} hole — the PORTNAME grab used a sed [?+]? pattern, a literal
+# '?' in POSIX BRE, so it never matched; and only ${PORTNAME} was substituted.)
+_pf_expand() {
+	_pf_x=$1
+	_pf_x=$(printf '%s' "$_pf_x" | sed \
+		-e "s|\${PORTREVISION}|${_pf_PORTREVISION}|g" \
+		-e "s|\${PORTEPOCH}|${_pf_PORTEPOCH}|g" \
+		-e "s|\${PORTVERSION}|${_pf_PORTVERSION}|g" \
+		-e "s|\${DISTVERSION}|${_pf_DISTVERSION}|g" \
+		-e "s|\${PKGNAME}|${_pf_PKGNAME}|g" \
+		-e "s|\${DISTNAME}|${_pf_DISTNAME}|g" \
+		-e "s|\${GH_ACCOUNT}|${_pf_GH_ACCOUNT}|g" \
+		-e "s|\${GH_PROJECT}|${_pf_GH_PROJECT}|g" \
+		-e "s|\${GH_TAGNAME}|${_pf_GH_TAGNAME}|g" \
+		-e "s|\${PORTNAME}|${_pf_PORTNAME}|g")
+	printf '%s' "$_pf_x"
+}
+
 prefetch_patchfiles() {
 	_pf_mk="$1/Makefile"
 	[ -f "$_pf_mk" ] || return 0
-	_pf_pn=$(sed -n 's/^PORTNAME[[:space:]]*[?+]?=[[:space:]]*\(.*\)$/\1/p' "$_pf_mk" | head -n 1)
+	# Extract the URL-relevant variables with the awk/ERE _pf_value — each is
+	# a single continuation-aware lookup. (run #18: the old sed [?+]? pattern
+	# is a literal '?' in POSIX BRE, so PORTNAME never matched and the patch
+	# URLs went out with empty holes.)
+	_pf_PORTNAME=$(_pf_value "$_pf_mk" PORTNAME)
+	_pf_PORTVERSION=$(_pf_value "$_pf_mk" PORTVERSION)
+	_pf_DISTVERSION=$(_pf_value "$_pf_mk" DISTVERSION)
+	_pf_PORTREVISION=$(_pf_value "$_pf_mk" PORTREVISION)
+	_pf_PORTEPOCH=$(_pf_value "$_pf_mk" PORTEPOCH)
+	_pf_PKGNAME=$(_pf_value "$_pf_mk" PKGNAME)
+	_pf_DISTNAME=$(_pf_value "$_pf_mk" DISTNAME)
+	_pf_GH_ACCOUNT=$(_pf_value "$_pf_mk" GH_ACCOUNT)
+	_pf_GH_PROJECT=$(_pf_value "$_pf_mk" GH_PROJECT)
+	_pf_GH_TAGNAME=$(_pf_value "$_pf_mk" GH_TAGNAME)
+	# bsd.port.mk derives PORTVERSION from DISTVERSION when the former is
+	# unset; mirror that so ${PORTVERSION} expands sensibly.
+	[ -n "$_pf_PORTVERSION" ] || _pf_PORTVERSION="$_pf_DISTVERSION"
 	_pf_sites=$(_pf_value "$_pf_mk" PATCH_SITES)
 	_pf_files=$(_pf_value "$_pf_mk" PATCHFILES)
 	[ -n "$_pf_files" ] || return 0
-	pf_diag "prefetch: $1 PORTNAME='$_pf_pn'"
+	pf_diag "prefetch: $1 PORTNAME='$_pf_PORTNAME' GH_PROJECT='$_pf_GH_PROJECT'"
 	pf_diag "prefetch: sites=[$_pf_sites]"
 	pf_diag "prefetch: files=[$_pf_files]"
 	for _pf_f in $_pf_files; do
 		_pf_b=${_pf_f%%:*}
+		_pf_b=$(_pf_expand "$_pf_b")
 		[ -n "$_pf_b" ] || continue
 		if [ -s "$DISTDIR/$_pf_b" ]; then
 			pf_diag "prefetch: $_pf_b already in DISTDIR — skip"
@@ -476,7 +516,7 @@ prefetch_patchfiles() {
 		_pf_ok=0
 		for _pf_t in 1 2 3; do
 			for _pf_s in $_pf_sites; do
-				_pf_u=$(printf '%s' "$_pf_s" | sed "s|\${PORTNAME}|${_pf_pn}|g")
+				_pf_u=$(_pf_expand "$_pf_s")
 				mkdir -p "$DISTDIR"
 				if fetch -q -o "$DISTDIR/$_pf_b" "${_pf_u}${_pf_b}"; then
 					_pf_ok=1
