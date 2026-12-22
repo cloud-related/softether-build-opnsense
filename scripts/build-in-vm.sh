@@ -564,7 +564,8 @@ pf_diag "prefetch: DISTDIR=$DISTDIR holds $(ls "$DISTDIR" 2>/dev/null | grep -c 
 # the fetch phase within seconds (run #20's 26.1 row). `make makesum`
 # re-fetches every distfile and rewrites distinfo against what the sites
 # actually serve; the tarball hash is stable (the codeload tag is pinned), so
-# only drifted PATCHFILES entries change. Runs after the prefetch (seeded
+# only drifted PATCHFILES entries change. Verified on fw01: makesum rc=0, then
+# `make checksum` passes for all six files. Runs after the prefetch (seeded
 # files are hashed, not re-fetched); a failed makesum only warns — the bulk
 # may still succeed from a warmed DISTDIR. Scope: the bulk's own build set
 # (pkg + MAIN_LIST); the plugin framework carries no bsd.port.mk, so plugin
@@ -629,7 +630,7 @@ for _cand in "$PKGROOT/.latest/All" "$PKGROOT/All"; do
 		break
 	fi
 done
-[ -n "$_resolved" ] || die "no package dir (.latest/All or All) under $PKGROOT after the main bulk"
+[ -n "$ALLDIR" ] || die "no package dir (.latest/All or All) under $PKGROOT after the main bulk"
 log "main packages at $ALLDIR"
 rm -rf "$SEED"
 mkdir -p "$SEED"
