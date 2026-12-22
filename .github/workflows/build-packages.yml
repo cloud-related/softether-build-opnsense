@@ -308,7 +308,7 @@ jobs:
             # pkg's own ABI format.
             abi_art=$(printf '%s' "$abi" | tr ':' '-')
             found=0
-            for f in ../assembled/pkg-out-*-"$abi_art"/*.pkg; do
+            for f in ../assembled/pkg-out-*"-$abi_art"/*.pkg; do
               [ -f "$f" ] && { cp "$f" "$abi/latest/"; found=1; }
             done
             [ "$found" = 1 ] || echo "publish: warning: no packages for $abi"
@@ -369,13 +369,32 @@ jobs:
             set -eu
             command -v pkg >/dev/null 2>&1 || export PATH="$PATH:/usr/sbin"
             command -v pkg >/dev/null 2>&1 || { echo "publish: pkg(8) missing in the VM" >&2; exit 1; }
+            # pkg repo flags per freebsd/pkg src/repo.c: -f does not exist
+            # (getopt "+c:g:hk:lm:o:qst:" -> usage -> exit 1, which killed
+            # run #25's publish 62 s in); -s is the hash-symlink boolean,
+            # not a key argument. Signing takes -t <keytype> -k <keyfile>;
+            # the key is OpenSSH-format RSA and Assemble already proved it
+            # parses (ssh-keygen -y derived repo.pub from it). No -o: the
+            # catalogue lands beside the repo path, the form
+            # build-in-vm.sh uses successfully on the build side.
+            rc=0
             if [ -s "$PWD/signing.key" ]; then
-              pkg repo -f -o "$PWD/site" -s "$PWD/signing.key" "$PWD/site"
+              pkg repo -t rsa -k "$PWD/signing.key" "$PWD/site" || rc=$?
+              if [ "$rc" -ne 0 ]; then
+                echo "::error::publish: pkg repo signing failed (rc=$rc)" >&2
+                exit 1
+              fi
+              echo "::notice::publish: repository signed with PKG_SIGNING_KEY"
             else
               # Unsigned interim wave (PKG_SIGNING_KEY not set yet): no
               # repo.pub; pkg(8) clients warn on install until the key
               # lands and the next wave re-signs.
-              pkg repo -f -o "$PWD/site" "$PWD/site"
+              pkg repo "$PWD/site" || rc=$?
+              if [ "$rc" -ne 0 ]; then
+                echo "::error::publish: pkg repo failed (rc=$rc)" >&2
+                exit 1
+              fi
+              echo "::warning::publish: repository left unsigned"
             fi
             ls -l site/meta.conf site/packagesite.*
             ls -l site/repo.pub 2>/dev/null || true
