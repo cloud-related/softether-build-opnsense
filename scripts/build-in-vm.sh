@@ -309,7 +309,7 @@ git clone --depth 1 --branch "$TAG" https://github.com/opnsense/core "$CORE_SIBL
 # conflated — §2).
 BUILD_CONF="$TOOLSDIR/config/$SERIES/build.conf"
 [ -f "$BUILD_CONF" ] || die "no $BUILD_CONF — does opnsense/tools carry config/$SERIES at $TAG?"
-OS_PIN=$(awk -F= '/^OS[ \t]*\??=/{gsub(/[ \t"]/"","$2); print $2; exit}' "$BUILD_CONF" | sed -e 's/-RELEASE$//')
+OS_PIN=$(awk -F= '/^OS[ \t]*\??=/{gsub(/[ \t"]/,"",$2); print $2; exit}' "$BUILD_CONF" | sed -e 's/-RELEASE$//')
 [ -n "$OS_PIN" ] || die "no OS?= pin in $BUILD_CONF"
 [ "${OS_PIN%%.*}" = "${RELEASE%%.*}" ] || die "build.conf pins OS $OS_PIN for series $SERIES, but the row asks for FreeBSD $RELEASE — series/release conflated"
 if [ "$OS_PIN" = "$RELEASE" ]; then
@@ -510,7 +510,7 @@ prefetch_patchfiles() {
 	[ -n "$_pf_PORTVERSION" ] || _pf_PORTVERSION="$_pf_DISTVERSION"
 	_pf_sites=$(_pf_value "$_pf_mk" PATCH_SITES)
 	_pf_files=$(_pf_value "$_pf_mk" PATCHFILES)
-	[ -n "_pf_files" ] || return 0
+	[ -n "$_pf_files" ] || return 0
 	pf_diag "prefetch: $1 PORTNAME='$_pf_PORTNAME' GH_PROJECT='$_pf_GH_PROJECT'"
 	pf_diag "prefetch: sites=[$_pf_sites]"
 	pf_diag "prefetch: files=[$_pf_files]"
@@ -564,8 +564,7 @@ pf_diag "prefetch: DISTDIR=$DISTDIR holds $(ls "$DISTDIR" 2>/dev/null | grep -c 
 # the fetch phase within seconds (run #20's 26.1 row). `make makesum`
 # re-fetches every distfile and rewrites distinfo against what the sites
 # actually serve; the tarball hash is stable (the codeload tag is pinned), so
-# only drifted PATCHFILES entries change. Verified on fw01: makesum rc=0, then
-# `make checksum` passes for all six files. Runs after the prefetch (seeded
+# only drifted PATCHFILES entries change. Runs after the prefetch (seeded
 # files are hashed, not re-fetched); a failed makesum only warns — the bulk
 # may still succeed from a warmed DISTDIR. Scope: the bulk's own build set
 # (pkg + MAIN_LIST); the plugin framework carries no bsd.port.mk, so plugin
@@ -630,7 +629,7 @@ for _cand in "$PKGROOT/.latest/All" "$PKGROOT/All"; do
 		break
 	fi
 done
-[ -n "$ALLDIR" ] || die "no package dir (.latest/All or All) under $PKGROOT after the main bulk"
+[ -n "$_resolved" ] || die "no package dir (.latest/All or All) under $PKGROOT after the main bulk"
 log "main packages at $ALLDIR"
 rm -rf "$SEED"
 mkdir -p "$SEED"
