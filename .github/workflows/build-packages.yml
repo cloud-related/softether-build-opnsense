@@ -274,6 +274,7 @@ jobs:
       - name: Assemble the gh-pages tree (§5.3, §9)
         env:
           GH_TOKEN: ${{ github.token }}
+          PKG_SIGNING_KEY: ${{ secrets.PKG_SIGNING_KEY }}
         run: |
           set -eu
           SITE="$PWD/site"
@@ -340,10 +341,20 @@ jobs:
 
           # --- signing key: private key secret -> repo.pub ---------------------
           # pkg(8) signing keys are OpenSSH-format; derive the public key
-          # with ssh-keygen (present on ubuntu-latest).
-          printf '%s\n' "${PKG_SIGNING_KEY}" > ../signing.key
-          chmod 600 ../signing.key
-          ssh-keygen -y -f ../signing.key > repo.pub
+          # with ssh-keygen (present on ubuntu-latest). Run #24: this step
+          # referenced ${PKG_SIGNING_KEY} with no env mapping — under set -u
+          # an unbound variable killed the publish job 16 s in. The secret
+          # is an owner action (§5.3, task-10 checklist); until it exists the
+          # wave publishes unsigned (warning below) so the gh-pages landing
+          # is verifiable without the key, and signing engages by itself the
+          # moment the secret lands.
+          if [ -n "${PKG_SIGNING_KEY:-}" ]; then
+            printf '%s\n' "${PKG_SIGNING_KEY}" > ../signing.key
+            chmod 600 ../signing.key
+            ssh-keygen -y -f ../signing.key > repo.pub
+          else
+            echo "::warning::publish: PKG_SIGNING_KEY secret not set — publishing an unsigned repository"
+          fi
 
           echo "publish: assembled tree:"
           find . -maxdepth 2 -name '*.pkg' | head -20
@@ -358,8 +369,16 @@ jobs:
             set -eu
             command -v pkg >/dev/null 2>&1 || export PATH="$PATH:/usr/sbin"
             command -v pkg >/dev/null 2>&1 || { echo "publish: pkg(8) missing in the VM" >&2; exit 1; }
-            pkg repo -f -o "$PWD/site" -s "$PWD/signing.key" "$PWD/site"
-            ls -l site/meta.conf site/packagesite.* site/repo.pub
+            if [ -s "$PWD/signing.key" ]; then
+              pkg repo -f -o "$PWD/site" -s "$PWD/signing.key" "$PWD/site"
+            else
+              # Unsigned interim wave (PKG_SIGNING_KEY not set yet): no
+              # repo.pub; pkg(8) clients warn on install until the key
+              # lands and the next wave re-signs.
+              pkg repo -f -o "$PWD/site" "$PWD/site"
+            fi
+            ls -l site/meta.conf site/packagesite.*
+            ls -l site/repo.pub 2>/dev/null || true
 
       - name: Force-push gh-pages
         env:
