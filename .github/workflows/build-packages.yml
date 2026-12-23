@@ -308,7 +308,7 @@ jobs:
             # pkg's own ABI format.
             abi_art=$(printf '%s' "$abi" | tr ':' '-')
             found=0
-            for f in ../assembled/pkg-out-*"-$abi_art"/*.pkg; do
+            for f in ../assembled/pkg-out-*-"$abi_art"/*.pkg; do
               [ -f "$f" ] && { cp "$f" "$abi/latest/"; found=1; }
             done
             [ "$found" = 1 ] || echo "publish: warning: no packages for $abi"
@@ -339,9 +339,23 @@ jobs:
           sed -i '/<!--STATUS-->/r ../status.fragment' index.html
           sed -i "s/__GENERATED__/$(date -u '+%Y-%m-%d %H:%M UTC')/" index.html
 
-          # --- signing key: private key secret -> repo.pub ---------------------
-          # pkg(8) signing keys are OpenSSH-format; derive the public key
-          # with ssh-keygen (present on ubuntu-latest). Run #24: this step
+          # --- signing key: private key secret -> PEM + repo.pub ---------------
+          # Run #26 post-mortem (owner confirmed the read): pkg's signers
+          # need an OpenSSL PEM key — libpkg/pkgsign_ossl.c loads it with
+          # PEM_read_PrivateKey and freebsd/pkg has no OpenSSH-format parser
+          # at all (code searches for "openssh" and "ssh-keygen": zero
+          # hits), so an ssh-keygen-format secret fails PEM parsing — the
+          # rc=1 run #26's Sign step hit with valid flags. docs/pkg-repo.8's
+          # canonical RSA key is `openssl genrsa -out repo.key 2048`. So:
+          # write the secret out, read its marker line (a format marker, not
+          # secret material — safe in an annotation), pass PEM through
+          # untouched, convert OpenSSH-format -> PKCS#8 PEM with python3's
+          # cryptography library (pip fallback; Ubuntu 24.04 needs
+          # --break-system-packages), or fail loudly with the fix. repo.pub
+          # must be PEM too: pkg's client verification reads it with
+          # PEM_read_bio_PUBKEY, so the old ssh-keygen -y derivation (an
+          # "ssh-rsa AAAA..." line) would have been rejected by a client's
+          # PUBKEY= setting even once signing worked. Run #24: this step
           # referenced ${PKG_SIGNING_KEY} with no env mapping — under set -u
           # an unbound variable killed the publish job 16 s in. The secret
           # is an owner action (§5.3, task-10 checklist); until it exists the
@@ -349,9 +363,66 @@ jobs:
           # is verifiable without the key, and signing engages by itself the
           # moment the secret lands.
           if [ -n "${PKG_SIGNING_KEY:-}" ]; then
-            printf '%s\n' "${PKG_SIGNING_KEY}" > ../signing.key
+            printf '%s\n' "${PKG_SIGNING_KEY}" > ../signing.key.raw
+            chmod 600 ../signing.key.raw
+            marker=$(grep -m1 '[^[:space:]]' ../signing.key.raw | tr -d '\r' || true)
+            echo "::warning::sign-diag:: secret marker: ${marker}"
+            case "$marker" in
+              *OPENSSH\ PRIVATE\ KEY*)
+                conv=""
+                if python3 -c 'import cryptography' 2>/dev/null; then
+                  conv=1
+                elif pip3 install --quiet --disable-pip-version-check cryptography 2>/dev/null \
+                  || pip3 install --quiet --disable-pip-version-check --break-system-packages cryptography 2>/dev/null; then
+                  conv=1
+                fi
+                if [ -z "$conv" ]; then
+                  echo "::error::sign-fail:: secret is OpenSSH-format and python3/cryptography is unavailable to convert it — replace the PKG_SIGNING_KEY secret with an OpenSSL PEM key: openssl genrsa -out repo.key 2048; openssl rsa -in repo.key -pubout -out repo.pub"
+                  exit 1
+                fi
+                convrc=0
+                python3 - ../signing.key.raw ../signing.key <<'PYEOF' || convrc=$?
+          import sys
+          from cryptography.hazmat.primitives import serialization
+          from cryptography.hazmat.primitives.serialization import load_ssh_private_key
+          with open(sys.argv[1], "rb") as f:
+              key = load_ssh_private_key(f.read(), None)
+          pem = key.private_bytes(
+              encoding=serialization.Encoding.PEM,
+              format=serialization.PrivateFormat.PKCS8,
+              encryption_algorithm=serialization.NoEncryption(),
+          )
+          with open(sys.argv[2], "wb") as f:
+              f.write(pem)
+          PYEOF
+                if [ "$convrc" -ne 0 ]; then
+                  echo "::error::sign-fail:: OpenSSH-to-PEM conversion failed (cryptography could not read or export the key — a passphrase-protected or unsupported key is the usual cause)"
+                  exit 1
+                fi
+                echo "::warning::sign-diag:: converted the OpenSSH-format secret to PKCS#8 PEM"
+                ;;
+              *PRIVATE\ KEY*)
+                # Already PEM (PKCS#1 or PKCS#8) — pkg reads these directly.
+                cp ../signing.key.raw ../signing.key
+                ;;
+              *)
+                echo "::error::sign-fail:: secret does not look like a private key (marker: ${marker}) — expected an OpenSSL PEM key or an OpenSSH-format key"
+                exit 1
+                ;;
+            esac
+            rm -f ../signing.key.raw
             chmod 600 ../signing.key
-            ssh-keygen -y -f ../signing.key > repo.pub
+            # repo.pub = PEM public key (pkg clients verify with
+            # PEM_read_bio_PUBKEY). openssl pkey reads both PKCS#1 and
+            # PKCS#8 PEM; the rsa form covers older openssl builds.
+            if ! openssl pkey -in ../signing.key -pubout -out repo.pub 2>/tmp/puberr; then
+              if ! openssl rsa -in ../signing.key -pubout -out repo.pub 2>>/tmp/puberr; then
+                echo "::error::sign-fail:: repo.pub derivation failed: $(tail -n 5 /tmp/puberr | tr '\n' '|' | sed 's/%/%25/g')"
+                exit 1
+              fi
+            fi
+            echo "::warning::sign-diag:: repo.pub is PEM: $(head -n 1 repo.pub | tr -d '\r')"
+            ssh-keygen -l -f ../signing.key 2>/dev/null | sed 's/^/::warning::sign-diag:: ssh-keygen -l: /' || true
           else
             echo "::warning::publish: PKG_SIGNING_KEY secret not set — publishing an unsigned repository"
           fi
@@ -369,29 +440,40 @@ jobs:
             set -eu
             command -v pkg >/dev/null 2>&1 || export PATH="$PATH:/usr/sbin"
             command -v pkg >/dev/null 2>&1 || { echo "publish: pkg(8) missing in the VM" >&2; exit 1; }
-            # pkg repo flags per freebsd/pkg src/repo.c: -f does not exist
-            # (getopt "+c:g:hk:lm:o:qst:" -> usage -> exit 1, which killed
-            # run #25's publish 62 s in); -s is the hash-symlink boolean,
-            # not a key argument. Signing takes -t <keytype> -k <keyfile>;
-            # the key is OpenSSH-format RSA and Assemble already proved it
-            # parses (ssh-keygen -y derived repo.pub from it). No -o: the
-            # catalogue lands beside the repo path, the form
-            # build-in-vm.sh uses successfully on the build side.
+            # pkg repo flags per freebsd/pkg src/repo.c and docs/pkg-repo.8:
+            # -f does not exist (getopt "+c:g:hk:lm:o:qst:" -> usage -> exit
+            # 1, which killed run #25's publish 62 s in); -s is the hash-
+            # symlink boolean, not a key argument. Signing takes -t <keytype>
+            # -k <keyfile>. Run #26: valid flags, still rc=1 with nothing
+            # captured — the key format was the suspect (pkg's signers need
+            # OpenSSL PEM; Assemble now normalises the secret to PEM).
+            # Whatever still fails, the command's output is replayed as one
+            # annotation: the job log 403s, so the annotation is the only
+            # readable channel. No -o: the catalogue lands beside the repo
+            # path, the form build-in-vm.sh uses successfully on the build
+            # side.
+            echo "::warning::sign-diag:: pkg $(pkg --version 2>&1 | head -n 1 | tr '\n' ' '); site packages: $(find "$PWD/site" -name '*.pkg' 2>/dev/null | wc -l | tr -d ' ')"
             rc=0
             if [ -s "$PWD/signing.key" ]; then
-              pkg repo -t rsa -k "$PWD/signing.key" "$PWD/site" || rc=$?
+              # -t must match the key: pkg-repo.8 lists rsa, ecdsa, eddsa
+              # (ecc alias), mldsa, slhdsa. ed25519 keys go as eddsa.
+              ktype=rsa
+              if openssl pkey -in "$PWD/signing.key" -noout -text 2>/dev/null | grep -qi ed25519; then
+                ktype=eddsa
+              fi
+              pkg repo -t "$ktype" -k "$PWD/signing.key" "$PWD/site" > /tmp/repo-sign.log 2>&1 || rc=$?
               if [ "$rc" -ne 0 ]; then
-                echo "::error::publish: pkg repo signing failed (rc=$rc)" >&2
+                echo "::error::sign-fail:: pkg repo -t $ktype -k signing.key site exited rc=$rc — $(tail -n 20 /tmp/repo-sign.log | tr '\n' '|' | sed 's/%/%25/g')" >&2
                 exit 1
               fi
-              echo "::notice::publish: repository signed with PKG_SIGNING_KEY"
+              echo "::notice::publish: repository signed with PKG_SIGNING_KEY (type $ktype)"
             else
               # Unsigned interim wave (PKG_SIGNING_KEY not set yet): no
               # repo.pub; pkg(8) clients warn on install until the key
               # lands and the next wave re-signs.
-              pkg repo "$PWD/site" || rc=$?
+              pkg repo "$PWD/site" > /tmp/repo-sign.log 2>&1 || rc=$?
               if [ "$rc" -ne 0 ]; then
-                echo "::error::publish: pkg repo failed (rc=$rc)" >&2
+                echo "::error::sign-fail:: pkg repo (unsigned) exited rc=$rc — $(tail -n 20 /tmp/repo-sign.log | tr '\n' '|' | sed 's/%/%25/g')" >&2
                 exit 1
               fi
               echo "::warning::publish: repository left unsigned"
