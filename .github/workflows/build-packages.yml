@@ -452,6 +452,17 @@ jobs:
             # readable channel. No -o: the catalogue lands beside the repo
             # path, the form build-in-vm.sh uses successfully on the build
             # side.
+            # Per-ABI catalogues (fw01 install, after run #27): one
+            # `pkg repo` on $PWD/site writes a single data.pkg at the
+            # root listing every ABI's packages (88), and pkg(8) refuses
+            # to update from a repo whose catalogue contains a foreign
+            # ABI ("repository SoftEther contains packages with wrong
+            # ABI: FreeBSD:14:amd64"). So run `pkg repo` once per ABI
+            # dir; clients point at https://.../<ABI>/ (or %ABI%).
+            # Drop the stale root catalogue from the previous wave.
+            rm -f "$PWD/site/data.pkg" "$PWD/site/data.tzst" \
+                  "$PWD/site/packagesite.pkg" "$PWD/site/packagesite.tzst" \
+                  "$PWD/site/meta.conf"
             echo "::warning::sign-diag:: pkg $(pkg --version 2>&1 | head -n 1 | tr '\n' ' '); site packages: $(find "$PWD/site" -name '*.pkg' 2>/dev/null | wc -l | tr -d ' ')"
             rc=0
             if [ -s "$PWD/signing.key" ]; then
@@ -461,24 +472,30 @@ jobs:
               if openssl pkey -in "$PWD/signing.key" -noout -text 2>/dev/null | grep -qi ed25519; then
                 ktype=eddsa
               fi
-              pkg repo -t "$ktype" -k "$PWD/signing.key" "$PWD/site" > /tmp/repo-sign.log 2>&1 || rc=$?
+              for D in "$PWD"/site/FreeBSD:*/; do
+                [ -d "$D" ] || continue
+                pkg repo -t "$ktype" -k "$PWD/signing.key" "$D" > /tmp/repo-sign.log 2>&1 || rc=$?
               if [ "$rc" -ne 0 ]; then
-                echo "::error::sign-fail:: pkg repo -t $ktype -k signing.key site exited rc=$rc — $(tail -n 20 /tmp/repo-sign.log | tr '\n' '|' | sed 's/%/%25/g')" >&2
+                echo "::error::sign-fail:: pkg repo -t $ktype -k signing.key ${D} exited rc=$rc — $(tail -n 20 /tmp/repo-sign.log | tr '\n' '|' | sed 's/%/%25/g')" >&2
                 exit 1
               fi
-              echo "::notice::publish: repository signed with PKG_SIGNING_KEY (type $ktype)"
+              done
+              echo "::notice::publish: per-ABI repositories signed with PKG_SIGNING_KEY (type $ktype)"
             else
               # Unsigned interim wave (PKG_SIGNING_KEY not set yet): no
               # repo.pub; pkg(8) clients warn on install until the key
               # lands and the next wave re-signs.
-              pkg repo "$PWD/site" > /tmp/repo-sign.log 2>&1 || rc=$?
+              for D in "$PWD"/site/FreeBSD:*/; do
+                [ -d "$D" ] || continue
+                pkg repo "$D" > /tmp/repo-sign.log 2>&1 || rc=$?
               if [ "$rc" -ne 0 ]; then
-                echo "::error::sign-fail:: pkg repo (unsigned) exited rc=$rc — $(tail -n 20 /tmp/repo-sign.log | tr '\n' '|' | sed 's/%/%25/g')" >&2
+                echo "::error::sign-fail:: pkg repo (unsigned) ${D} exited rc=$rc — $(tail -n 20 /tmp/repo-sign.log | tr '\n' '|' | sed 's/%/%25/g')" >&2
                 exit 1
               fi
-              echo "::warning::publish: repository left unsigned"
+              done
+              echo "::warning::publish: repositories left unsigned"
             fi
-            ls -l site/meta.conf site/packagesite.*
+            ls -l "$PWD"/site/FreeBSD:*/meta.conf "$PWD"/site/FreeBSD:*/packagesite.*
             ls -l site/repo.pub 2>/dev/null || true
 
       - name: Force-push gh-pages
