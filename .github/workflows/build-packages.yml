@@ -459,10 +459,9 @@ jobs:
             # ABI ("repository SoftEther contains packages with wrong
             # ABI: FreeBSD:14:amd64"). So run `pkg repo` once per ABI
             # dir; clients point at https://.../<ABI>/ (or %ABI%).
-            # Drop the stale root catalogue from the previous wave.
-            rm -f "$PWD/site/data.pkg" "$PWD/site/data.tzst" \
-                  "$PWD/site/packagesite.pkg" "$PWD/site/packagesite.tzst" \
-                  "$PWD/site/meta.conf"
+            # Stale root-catalogue removal lives in the Force-push step,
+            # host-side: the VM sync-back does not propagate deletions,
+            # so an rm here never reached gh-pages (run #28).
             echo "::warning::sign-diag:: pkg $(pkg --version 2>&1 | head -n 1 | tr '\n' ' '); site packages: $(find "$PWD/site" -name '*.pkg' 2>/dev/null | wc -l | tr -d ' ')"
             rc=0
             if [ -s "$PWD/signing.key" ]; then
@@ -474,7 +473,19 @@ jobs:
               fi
               for D in "$PWD"/site/FreeBSD:*/; do
                 [ -d "$D" ] || continue
+                # pkg repo recurses into every .pkg beneath the repo
+                # path, including previous/ (fw01, run #28: 90 entries,
+                # duplicate package names, sqlite UNIQUE-index noise on
+                # pkg update). Stage previous/ aside so the catalogue
+                # holds latest only; the published tree keeps both
+                # generations (§9).
+                if [ -d "$D/previous" ]; then
+                  mv "$D/previous" "$PWD/site/.previous-staging"
+                fi
                 pkg repo -t "$ktype" -k "$PWD/signing.key" "$D" > /tmp/repo-sign.log 2>&1 || rc=$?
+                if [ -d "$PWD/site/.previous-staging" ]; then
+                  mv "$PWD/site/.previous-staging" "$D/previous"
+                fi
               if [ "$rc" -ne 0 ]; then
                 echo "::error::sign-fail:: pkg repo -t $ktype -k signing.key ${D} exited rc=$rc — $(tail -n 20 /tmp/repo-sign.log | tr '\n' '|' | sed 's/%/%25/g')" >&2
                 exit 1
@@ -487,7 +498,13 @@ jobs:
               # lands and the next wave re-signs.
               for D in "$PWD"/site/FreeBSD:*/; do
                 [ -d "$D" ] || continue
+                if [ -d "$D/previous" ]; then
+                  mv "$D/previous" "$PWD/site/.previous-staging"
+                fi
                 pkg repo "$D" > /tmp/repo-sign.log 2>&1 || rc=$?
+                if [ -d "$PWD/site/.previous-staging" ]; then
+                  mv "$PWD/site/.previous-staging" "$D/previous"
+                fi
               if [ "$rc" -ne 0 ]; then
                 echo "::error::sign-fail:: pkg repo (unsigned) ${D} exited rc=$rc — $(tail -n 20 /tmp/repo-sign.log | tr '\n' '|' | sed 's/%/%25/g')" >&2
                 exit 1
@@ -508,6 +525,11 @@ jobs:
             echo "publish: tree identical — nothing to push"
             exit 0
           fi
+          # Stale root catalogue from pre-wave-12 waves (clients now use
+          # per-ABI catalogues). Removed here, host-side: an rm inside
+          # the Sign VM never reached gh-pages — the VM sync-back does
+          # not propagate deletions (run #28 left data.pkg at the root).
+          rm -f data.pkg data.tzst packagesite.pkg packagesite.tzst meta.conf
           git -c user.name="github-actions[bot]" \
               -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
               add -A
