@@ -298,28 +298,29 @@ jobs:
           done
 
           # --- fresh latest from this wave's artifacts -------------------------
-          while IFS= read -r abi; do
-            [ -n "$abi" ] || continue
-            mkdir -p "$abi/latest"
-            # The artifact name carries the dash form of the ABI (run #17:
-            # colons are banned in artifact names), so the assembled dir
-            # under assembled/ is named with dashes — match on that. The
-            # gh-pages dir keeps the raw ABI: the published layout mirrors
-            # pkg's own ABI format.
-            abi_art=$(printf '%s' "$abi" | tr ':' '-')
+          while IFS= read -r ver; do
+            [ -n "$ver" ] || continue
+            mkdir -p "$ver/latest"
+            # Published dirs are keyed by OPNsense series (26.7/), not
+            # by FreeBSD ABI — clients think in series, and series is
+            # the collision-free key (27.1 and 26.7 both build on
+            # FreeBSD:15:amd64). The artifact name is
+            # pkg-out-<version>-<abi_safe>, so match on the version
+            # prefix; the ABI suffix only disambiguates rows sharing a
+            # version, which versions.json does not have.
             found=0
-            for f in ../assembled/pkg-out-*-"$abi_art"/*.pkg; do
-              [ -f "$f" ] && { cp "$f" "$abi/latest/"; found=1; }
+            for f in ../assembled/pkg-out-"$ver"-*/*.pkg; do
+              [ -f "$f" ] && { cp "$f" "$ver/latest/"; found=1; }
             done
-            [ "$found" = 1 ] || echo "publish: warning: no packages for $abi"
-          done < <(jq -r '.[] | select(.status == "active") | .abi' ../versions.json)
+            [ "$found" = 1 ] || echo "publish: warning: no packages for series $ver"
+          done < <(jq -r '.[] | select(.status == "active") | .version' ../versions.json)
 
-          # --- prune ABI dirs no longer in versions.json -----------------------
+          # --- prune series dirs no longer in versions.json --------------------
           for D in */; do
             [ -d "$D" ] || continue
-            abi="${D%/}"
-            if ! jq -e --arg a "$abi" '[.[] | select(.abi == $a)] | length > 0' ../versions.json >/dev/null 2>&1; then
-              echo "publish: pruning stale ABI dir $abi"
+            ver="${D%/}"
+            if ! jq -e --arg v "$ver" '[.[] | select(.version == $v)] | length > 0' ../versions.json >/dev/null 2>&1; then
+              echo "publish: pruning stale series dir $ver"
               rm -rf "$D"
             fi
           done
@@ -452,13 +453,14 @@ jobs:
             # readable channel. No -o: the catalogue lands beside the repo
             # path, the form build-in-vm.sh uses successfully on the build
             # side.
-            # Per-ABI catalogues (fw01 install, after run #27): one
+            # Per-series catalogues (fw01 install, after run #27): one
             # `pkg repo` on $PWD/site writes a single data.pkg at the
             # root listing every ABI's packages (88), and pkg(8) refuses
             # to update from a repo whose catalogue contains a foreign
             # ABI ("repository SoftEther contains packages with wrong
-            # ABI: FreeBSD:14:amd64"). So run `pkg repo` once per ABI
-            # dir; clients point at https://.../<ABI>/ (or %ABI%).
+            # ABI: FreeBSD:14:amd64"). So run `pkg repo` once per
+            # series dir (26.7/, 26.1/); clients point at
+            # https://.../<series>/.
             # Stale root-catalogue removal lives in the Force-push step,
             # host-side: the VM sync-back does not propagate deletions,
             # so an rm here never reached gh-pages (run #28).
@@ -471,7 +473,7 @@ jobs:
               if openssl pkey -in "$PWD/signing.key" -noout -text 2>/dev/null | grep -qi ed25519; then
                 ktype=eddsa
               fi
-              for D in "$PWD"/site/FreeBSD:*/; do
+              for D in "$PWD"/site/*/; do
                 [ -d "$D" ] || continue
                 # pkg repo recurses into every .pkg beneath the repo
                 # path, including previous/ (fw01, run #28: 90 entries,
@@ -491,12 +493,12 @@ jobs:
                 exit 1
               fi
               done
-              echo "::notice::publish: per-ABI repositories signed with PKG_SIGNING_KEY (type $ktype)"
+              echo "::notice::publish: per-series repositories signed with PKG_SIGNING_KEY (type $ktype)"
             else
               # Unsigned interim wave (PKG_SIGNING_KEY not set yet): no
               # repo.pub; pkg(8) clients warn on install until the key
               # lands and the next wave re-signs.
-              for D in "$PWD"/site/FreeBSD:*/; do
+              for D in "$PWD"/site/*/; do
                 [ -d "$D" ] || continue
                 if [ -d "$D/previous" ]; then
                   mv "$D/previous" "$PWD/site/.previous-staging"
@@ -512,7 +514,7 @@ jobs:
               done
               echo "::warning::publish: repositories left unsigned"
             fi
-            ls -l "$PWD"/site/FreeBSD:*/meta.conf "$PWD"/site/FreeBSD:*/packagesite.*
+            ls -l "$PWD"/site/*/meta.conf "$PWD"/site/*/packagesite.*
             ls -l site/repo.pub 2>/dev/null || true
 
       - name: Force-push gh-pages
@@ -526,7 +528,7 @@ jobs:
             exit 0
           fi
           # Stale root catalogue from pre-wave-12 waves (clients now use
-          # per-ABI catalogues). Removed here, host-side: an rm inside
+          # per-series catalogues). Removed here, host-side: an rm inside
           # the Sign VM never reached gh-pages — the VM sync-back does
           # not propagate deletions (run #28 left data.pkg at the root).
           rm -f data.pkg data.tzst packagesite.pkg packagesite.tzst meta.conf
