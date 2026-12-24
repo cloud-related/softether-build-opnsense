@@ -354,6 +354,67 @@ if grep -q '^PLUGIN_DEVEL[[:space:]]*=' "$PLUG_MK"; then
 	log "PLUGIN_DEVEL normalised to empty (package stays os-softether, not os-softether-devel)"
 fi
 
+# --- plugin identity / version (§4.1, Revision 11) -----------------------------
+# The overlay is verbatim upstream (PLUGIN_VERSION= 0.1,
+# PLUGIN_MAINTAINER= m.muenz@gmail.com, no PLUGIN_WWW), but mimugmail's
+# own repo publishes os-softether-0.3 — shipping 0.1 would be a
+# downgrade on a repo switch, and packages we sign must not credit
+# the upstream author. Floor the version, stamp a revision so our
+# build sorts strictly above upstream's, and override provenance.
+# Applied to the 4.x tree before the plugins5 copy, so both inherit.
+PLUG_FLOOR="0.3"
+PLUG_VER=$(sed -n 's/^PLUGIN_VERSION[[:space:]]*=[[:space:]]*//p' "$PLUG_MK" | head -n 1)
+[ -n "$PLUG_VER" ] || die "overlay Makefile has no PLUGIN_VERSION"
+if [ "$(printf '%s\n%s\n' "$PLUG_VER" "$PLUG_FLOOR" | sort -V | head -n 1)" = "$PLUG_VER" ] && [ "$PLUG_VER" != "$PLUG_FLOOR" ]; then
+	sed -i '' -e "s/^PLUGIN_VERSION[[:space:]]*=.*/PLUGIN_VERSION= $PLUG_FLOOR/" "$PLUG_MK"
+	log "PLUGIN_VERSION floored $PLUG_VER -> $PLUG_FLOOR (never publish below upstream's published version)"
+fi
+if grep -q '^PLUGIN_MAINTAINER[[:space:]]*=' "$PLUG_MK"; then
+	sed -i '' -e 's/^PLUGIN_MAINTAINER[[:space:]]*=.*/PLUGIN_MAINTAINER= cloud-related/' "$PLUG_MK"
+else
+	awk '
+		{
+			if (!ins && $0 ~ /^[[:space:]]*\.include .*plugins\.mk/) {
+				print "PLUGIN_MAINTAINER= cloud-related"
+				ins = 1
+			}
+			print
+		}
+	' "$PLUG_MK" > "$PLUG_MK.tmp" || die "PLUGIN_MAINTAINER insertion failed"
+	cat "$PLUG_MK.tmp" > "$PLUG_MK"
+	rm -f "$PLUG_MK.tmp"
+fi
+if ! grep -q '^PLUGIN_REVISION[[:space:]]*=' "$PLUG_MK"; then
+	awk '
+		{
+			if (!ins && $0 ~ /^[[:space:]]*\.include .*plugins\.mk/) {
+				print "PLUGIN_REVISION= 1"
+				ins = 1
+			}
+			print
+		}
+	' "$PLUG_MK" > "$PLUG_MK.tmp" || die "PLUGIN_REVISION insertion failed"
+	cat "$PLUG_MK.tmp" > "$PLUG_MK"
+	rm -f "$PLUG_MK.tmp"
+fi
+if ! grep -q '^PLUGIN_WWW[[:space:]]*=' "$PLUG_MK"; then
+	awk '
+		{
+			if (!ins && $0 ~ /^[[:space:]]*\.include .*plugins\.mk/) {
+				print "PLUGIN_WWW= https://github.com/cloud-related/softether-build-opnsense"
+				ins = 1
+			}
+			print
+		}
+	' "$PLUG_MK" > "$PLUG_MK.tmp" || die "PLUGIN_WWW insertion failed"
+	cat "$PLUG_MK.tmp" > "$PLUG_MK"
+	rm -f "$PLUG_MK.tmp"
+fi
+grep -q '^PLUGIN_MAINTAINER= cloud-related$' "$PLUG_MK" || die "PLUGIN_MAINTAINER override failed"
+grep -q '^PLUGIN_REVISION= 1$' "$PLUG_MK" || die "PLUGIN_REVISION insertion failed"
+grep -q '^PLUGIN_WWW= https://github.com/cloud-related/softether-build-opnsense$' "$PLUG_MK" || die "PLUGIN_WWW insertion failed"
+log "plugin identity stamped (version floor $PLUG_FLOOR, PLUGIN_REVISION= 1, maintainer/WWW -> cloud-related)"
+
 # --- os-softether5 scratch tree (§4.1 build note, resolved in Revision 8) --------
 rm -rf "$PLUGINS5"
 cp -a "$PLUGINS" "$PLUGINS5"
@@ -382,7 +443,30 @@ rm -f "$PLUG_MK5.tmp"
 grep -q '^PLUGIN_NAME= softether5$' "$PLUG_MK5" || die "plugin name patch failed"
 grep -q '^PLUGIN_DEPENDS= softether5$' "$PLUG_MK5" || die "plugin depends patch failed"
 grep -q '^PLUGIN_CONFLICTS= softether$' "$PLUG_MK5" || die "plugin conflicts insertion failed"
+# The identity stamps above ran on the 4.x tree before the plugins5
+# copy — they must have survived into the 5.x variant.
+grep -q '^PLUGIN_REVISION= 1$' "$PLUG_MK5" || die "5.x variant lost PLUGIN_REVISION"
+grep -q '^PLUGIN_MAINTAINER= cloud-related$' "$PLUG_MK5" || die "5.x variant lost PLUGIN_MAINTAINER override"
+grep -q '^PLUGIN_WWW= https://github.com/cloud-related/softether-build-opnsense$' "$PLUG_MK5" || die "5.x variant lost PLUGIN_WWW"
 log "os-softether5 patch applied (PLUGIN_NAME/PLUGIN_DEPENDS -> softether5, bare PLUGIN_CONFLICTS)"
+
+# Mutual conflicts: the 4.x variant must declare the 5.x one too, or a
+# 5.x -> 4.x switch leaves os-softether5 installed behind its binary
+# (the 5.x variant declares softether above; binary-vs-binary
+# conflicts come from the ports themselves).
+awk '
+	{
+		if (!ins && $0 ~ /^[[:space:]]*\.include .*plugins\.mk/) {
+			print "PLUGIN_CONFLICTS= softether5"
+			ins = 1
+		}
+		print
+	}
+' "$PLUG_MK" > "$PLUG_MK.tmp" || die "4.x conflicts insertion failed"
+cat "$PLUG_MK.tmp" > "$PLUG_MK"
+rm -f "$PLUG_MK.tmp"
+grep -q '^PLUGIN_CONFLICTS= softether5$' "$PLUG_MK" || die "4.x conflicts insertion failed"
+log "os-softether conflicts stamped (bare PLUGIN_CONFLICTS= softether5)"
 
 register_tree main "$MAIN"
 
