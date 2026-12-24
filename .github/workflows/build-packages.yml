@@ -424,6 +424,13 @@ jobs:
             fi
             echo "::warning::sign-diag:: repo.pub is PEM: $(head -n 1 repo.pub | tr -d '\r')"
             ssh-keygen -l -f ../signing.key 2>/dev/null | sed 's/^/::warning::sign-diag:: ssh-keygen -l: /' || true
+            # Fingerprint-signature clients fetch <url>repo.pub from the
+            # repo URL itself (fw01, 2026-12-24: "pkg: No signature
+            # found" against 26.7/ — repo.pub existed only at the site
+            # root). Serve it inside each series dir too.
+            for L in */latest; do
+              [ -d "$L" ] && cp repo.pub "${L%/latest}/repo.pub"
+            done
           else
             echo "::warning::publish: PKG_SIGNING_KEY secret not set — publishing an unsigned repository"
           fi
