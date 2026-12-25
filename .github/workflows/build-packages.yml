@@ -41,7 +41,9 @@
 # (Ubuntu runners ship no pkg), add repo.pub / index.html / .nojekyll, and
 # force-push the whole tree to gh-pages — whose history stays one commit,
 # which is also the retention store (§1 decision note). The status page's
-# table is filled per ABI from the assembled tree at publish time.
+# table is filled per series from the assembled tree at publish time, and
+# a GitHub Release carrying the wave's raw .pkg files is published as the
+# persistent, public mirror (artifacts expire after 1 day and need auth).
 #
 # Hash format: this repo stores SHA-256 objects (new-repo default); the
 # publish job inits its local gh-pages repo with --object-format=sha256
@@ -328,13 +330,29 @@ jobs:
           # --- static files carried from the main checkout ---------------------
           cp ../index.html .
           cp ../.nojekyll .
-          # Fill the status page: last published generation per ABI (§1
-          # public-service posture — the page shows what this deploy holds).
+          # Fill the status page: the four SoftEther package versions per
+          # series, read from the latest/ filenames (§1 public-service
+          # posture — what a client will actually get, not a raw package
+          # count of mostly dependencies). The trailing dash in each
+          # prefix keeps softether- distinct from softether5-.
+          ver_of() {
+            for f in "$1/$2"*.pkg; do
+              [ -f "$f" ] || continue
+              v=$(basename "$f"); v="${v#$2}"; v="${v%.pkg}"
+              printf '%s' "$v"
+              return
+            done
+            printf '-'
+          }
           {
             for D in */latest; do
               [ -d "$D" ] || continue
-              n=$(find "$D" -maxdepth 1 -name '*.pkg' | wc -l | tr -d ' ')
-              printf '<tr><td><code>%s</code></td><td>%s</td></tr>\n' "${D%/latest}" "$n"
+              printf '<tr><td><code>%s</code></td><td>%s</td><td>%s</td><td>%s</td><td>%s</td></tr>\n' \
+                "${D%/latest}" \
+                "$(ver_of "$D" 'softether-')" \
+                "$(ver_of "$D" 'softether5-')" \
+                "$(ver_of "$D" 'os-softether-')" \
+                "$(ver_of "$D" 'os-softether5-')"
             done
           } > ../status.fragment
           sed -i '/<!--STATUS-->/r ../status.fragment' index.html
@@ -550,3 +568,48 @@ jobs:
           # Pages 1 GB budget.
           du -sh . --exclude=.git
           du -sh */ */latest */previous 2>/dev/null || true
+
+      - name: Publish a GitHub Release with the wave's packages (§5.3)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          # Releases are the persistent, public mirror of a wave's raw
+          # .pkg files: artifacts expire after 1 day and need auth,
+          # gh-pages carries the signed catalogue pkg(8) reads, releases
+          # carry the files for browsing and manual install. One release
+          # per wave; asset names are series-prefixed because both rows
+          # build identically-named packages.
+          TAG="build-${GITHUB_RUN_NUMBER}"
+          rm -rf release-assets
+          mkdir -p release-assets
+          for D in site/*/latest; do
+            [ -d "$D" ] || continue
+            ver="${D%/latest}"
+            for f in "$D"/*.pkg; do
+              [ -f "$f" ] || continue
+              cp "$f" "release-assets/${ver}-$(basename "$f")"
+            done
+          done
+          echo "release-assets: $(ls release-assets/*.pkg | wc -l | tr -d ' ') packages"
+          {
+            echo "# Package build #${GITHUB_RUN_NUMBER}"
+            echo
+            echo "Signed pkg repository: https://cloud-related.github.io/softether-build-opnsense/<series>/"
+            echo
+            echo "| Series | ABI | FreeBSD | OPNsense tag |"
+            echo "|---|---|---|---|"
+            jq -r '.[] | select(.status == "active") | "| \(.version) | \(.abi) | \(.freebsd_release) | \(.tag) |"' versions.json
+          } > release-notes.md
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/*.pkg --clobber
+          else
+            gh release create "$TAG" --title "Package build #${GITHUB_RUN_NUMBER}" \
+              --notes-file release-notes.md release-assets/*.pkg
+          fi
+          # Retention: keep only the newest three build-* releases.
+          gh release list --limit 20 --json tagName --jq '.[].tagName' \
+            | grep '^build-' | tail -n +4 > /tmp/old-releases || true
+          while read -r old; do
+            [ -n "$old" ] && gh release delete "$old" --yes --cleanup-tag || true
+          done < /tmp/old-releases
