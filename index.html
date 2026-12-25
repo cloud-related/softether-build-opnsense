@@ -32,7 +32,7 @@
 
   <h2>What is here</h2>
   <div class="card">
-    <p>One signed <code>pkg</code> repository per ABI, published from
+    <p>One signed <code>pkg</code> repository per OPNsense series, published from
     <a href="https://github.com/cloud-related/softether-build-opnsense">softether-build-opnsense</a>:</p>
     <ul>
       <li><code>softether</code> — SoftEther VPN 4.x RTM (the stable train)</li>
@@ -46,22 +46,24 @@
 
   <h2>Add the repository (two files)</h2>
   <div class="card">
-    <p><strong>1.</strong> Download the public key to
-    <code>/usr/local/etc/ssl/certs/softether-repo.pub</code>
-    (it is published at <a href="repo.pub">repo.pub</a> on this site).</p>
-    <p><strong>2.</strong> Create <code>/usr/local/etc/pkg/repos/SoftEther.conf</code>:</p>
+    <p><strong>1.</strong> Create <code>/usr/local/etc/pkg/repos/SoftEther.conf</code>
+    (replace <code>26.7</code> with your series, e.g. <code>26.1</code>):</p>
 <pre>SoftEther: {
-  url: "https://cloud-related.github.io/softether-build-opnsense/${ABI}/latest",
-  signature_type: "PUBKEY",
-  pubkey: "/usr/local/etc/ssl/certs/softether-repo.pub",
-  enabled: yes,
-  priority: 10
+  url: "https://cloud-related.github.io/softether-build-opnsense/26.7/",
+  pubkey: "https://cloud-related.github.io/softether-build-opnsense/26.7/repo.pub",
+  priority: 10,
+  enabled: yes
 }</pre>
-    <p><strong>3.</strong> Install: <code>pkg install -y os-softether5</code>
-    (or <code>os-softether</code> for the 4.x train).</p>
-    <p class="note">The previous build generation is pinned via the same two files with
-    <code>/previous</code> instead of <code>/latest</code> in the URL — one-click rollback
-    while a fix lands.</p>
+    <p><strong>2.</strong> Install: <code>pkg install -y os-softether5</code>
+    (or <code>os-softether</code> for the 4.x train).
+    <code>IGNORE_OSVERSION=yes</code> may be needed on the first
+    <code>pkg update -f</code> until the build FreeBSD version catches up.</p>
+    <p class="note">The public key is fetched from the series directory automatically —
+    no local key file, and no <code>signature_type</code> line (pkg treats a
+    <code>pubkey</code> URL as a local path when one is set).</p>
+    <p class="note">The previous build generation is pinned by pointing
+    <code>url</code> at <code>&lt;series&gt;/previous/</code> instead of
+    <code>&lt;series&gt;/</code> — one-click rollback while a fix lands.</p>
   </div>
 
   <h2>Firewall notes</h2>
@@ -76,13 +78,13 @@
 
   <h2>Last published build</h2>
   <table>
-    <thead><tr><th>ABI</th><th>packages in <code>latest/</code></th></tr></thead>
+    <thead><tr><th>Series</th><th><code>softether</code></th><th><code>softether5</code></th><th><code>os-softether</code></th><th><code>os-softether5</code></th></tr></thead>
     <tbody><!--STATUS-->
-<tr><td><code>26.1</code></td><td>43</td></tr>
-<tr><td><code>26.7</code></td><td>45</td></tr>
+<tr><td><code>26.1</code></td><td>4.44.9807</td><td>5.02.5185_2,2</td><td>0.3_1</td><td>0.3_1</td></tr>
+<tr><td><code>26.7</code></td><td>4.44.9807</td><td>5.2.5192,2</td><td>0.3_1</td><td>0.3_1</td></tr>
     </tbody>
   </table>
-  <p class="note" id="generated">Generated 2026-12-24 16:39 UTC by the publish job; two generations
+  <p class="note" id="generated">Generated 2026-12-25 15:25 UTC by the publish job; two generations
   (<code>latest</code> + <code>previous</code>) are always kept.</p>
 
   <footer>
